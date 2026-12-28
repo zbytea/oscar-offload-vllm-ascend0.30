@@ -27,7 +27,7 @@
 在已安装 `torch`、`torch_npu`、CANN、`vllm`、`vllm-ascend v0.30.0`（以及开启卸载时所需的 `memcache` / `pyzmq`）的昇腾环境中：
 
 ```bash
-git clone --branch mixed-length-oscar-perf --single-branch --depth 1 https://github.com/ava131/oscar-offload-vllm-ascend0.30.git
+git clone --branch mixed-length-oscar-perf --single-branch --depth 1 https://github.com/zbytea/oscar-offload-vllm-ascend0.30.git
 cd oscar-offload-vllm-ascend0.30
 
 # 编译 AscendC 算子并安装插件（原生算子有变更时，即使使用 -e 也要重新安装）

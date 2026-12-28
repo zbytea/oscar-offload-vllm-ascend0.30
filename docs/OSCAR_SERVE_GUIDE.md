@@ -11,7 +11,7 @@
 使用以下命令获取支持单机多副本的发布分支：
 
 ```bash
-git clone -b oscar-release-vllm-0.30.0 https://github.com/ava131/oscar-offload-vllm-ascend0.30.git
+git clone -b oscar-release-vllm-0.30.0 https://github.com/zbytea/oscar-offload-vllm-ascend0.30.git
 cd oscar-offload-vllm-ascend0.30
 ```
 
