@@ -116,7 +116,8 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         if state is not None:
             native = self._native.build_for_graph_capture(common, state)
         elif draft_index is not None:
-            native = self._native.build_for_drafting(common, draft_index)
+            from .draft_discard import native_fia_draft_view
+            native = self._native.build_for_drafting(native_fia_draft_view(common, draft_index), draft_index)
         else:
             native = self._native.build(0, common)
         native.oscar_route = mode

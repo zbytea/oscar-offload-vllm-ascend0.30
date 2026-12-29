@@ -14,15 +14,13 @@ import torch
 from oscar_ascend import plugin
 from oscar_ascend.integration import draft_discard
 from oscar_ascend.integration.greedy_sampling import rejection_greedy_sample_with_triton
+from reference_paths import ASCEND, VLLM
 from test_first_draft_current_only import AscendAttentionState, common as prefill_common, config
 from test_greedy_sampling import _inputs
 from test_mtp_logical_slots import _case, _later_common
 from test_plugin import Provider, runner_module
 from test_prefill_state_contract_hooks import Descriptor, Mode, _invoke, _runner
 from test_runtime_native import definitions, load_our_module
-
-
-ASCEND = "references/vllm-ascend-v0.30.0/vllm_ascend/"
 
 
 @pytest.fixture(autouse=True)
@@ -93,7 +91,7 @@ def test_release_gdn_keeps_native_stable_sort(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["align", "none"])
 def test_release_mixed_gdn_state_comes_from_committed_page(monkeypatch, mode):
-    utils = definitions("references/vllm-v0.30.0/vllm/v1/attention/backends/utils.py",
+    utils = definitions(VLLM + "v1/attention/backends/utils.py",
                         "v030_native_mamba_table", {"mamba_get_block_table_tensor"},
                         {"torch": torch, "MambaSpec": NS}, monkeypatch)
     builder_type = "AscendGDNAttentionMetadataBuilder"
@@ -188,12 +186,49 @@ def test_release_proposer_keeps_corrected_lengths_and_logical_slots(monkeypatch,
     assert result == ([10 * 128 + 125, -1, -1, -1], [126])
 
 
+@pytest.mark.parametrize("async_counts", [False, True])
+def test_native_fia_uses_accepted_lengths_across_page_and_model_limits(monkeypatch, async_counts):
+    runner_api = definitions(VLLM + "v1/worker/gpu_model_runner.py", "runner_counts", set(), {},
+                             monkeypatch, methods=[("GPUModelRunner", "_get_valid_sampled_token_count")])
+    select = definitions(ASCEND + "attention/utils.py", "native_select_lengths", {"_select_seq_lens"},
+                         {"CrossAttentionSpec": type("CrossAttentionSpec", (), {})}, monkeypatch)
+    waits = []
+    runner = NS(input_batch=NS(num_reqs=3, req_ids=["b", "prefill", "a"],
+                               prev_sampled_token_ids=torch.zeros(3, 1)),
+                discard_request_mask=NS(gpu=torch.tensor([False, True, False])),
+                valid_sampled_token_count_cpu=torch.tensor([2, 0, 1, 99], dtype=torch.int64),
+                valid_sampled_token_count_event=NS(synchronize=lambda: waits.append(1)) if async_counts else None)
+    runner._get_valid_sampled_token_count = MethodType(runner_api._get_valid_sampled_token_count, runner)
+    proposer = NS(runner=runner, max_model_len=256)
+    scheduled = NS(scheduled_spec_decode_tokens={"a": [4], "b": [1, 2, 3]})
+    # Input order differs from the scheduler dictionary. The middle row is
+    # discarded prefill, with no speculative tokens. Row a wraps at draft 2.
+    base = torch.tensor([128, 23, 256], dtype=torch.int32)
+    common = NS(seq_lens=base, query_start_loc=torch.tensor([0, 4, 14, 16], dtype=torch.int32))
+    rejected = torch.tensor([2, 0, 1], dtype=torch.int32)
+    with draft_discard.native_draft_scope(proposer, common=common, rejected_tokens=rejected,
+                                          native_corrects_lengths=True, scheduler_output=scheduled):
+        assert draft_discard.native_fia_draft_view(common, 0) is common
+        assert waits == []
+        for index, expected in [(1, [127, 24, 256]), (2, [128, 25, 1])]:
+            optimistic = (base + index - 1) % 256 + 1
+            later = NS(num_reqs=3, _seq_lens_cpu=optimistic, seq_lens_cpu=None if async_counts else optimistic,
+                       seq_lens=torch.tensor(expected, dtype=torch.int32))
+            view = draft_discard.native_fia_draft_view(later, index)
+            actual = select._select_seq_lens(view, None, None, NS(model_config=NS()))
+            assert actual.tolist() == expected
+            assert torch.equal(later._seq_lens_cpu, (base + index - 1) % 256 + 1)
+            assert view.seq_lens is later.seq_lens
+    assert waits == ([1] if async_counts else [])
+    assert draft_discard.native_fia_draft_view(later, 1) is later
+
+
 def test_release_builder_main_draft_capture_and_virtual_block_boundary(monkeypatch):
-    definitions("references/vllm-v0.30.0/vllm/v1/attention/backend.py", "vllm.v1.attention.backend",
+    definitions(VLLM + "v1/attention/backend.py", "vllm.v1.attention.backend",
                 {"AttentionType", "MultipleOf", "AttentionBackend", "AttentionCGSupport", "AttentionMetadataBuilder"},
                 {"ABC": ABC, "abstractmethod": abstractmethod, "Enum": Enum, "Generic": Generic,
                  "M": TypeVar("M"), "ClassVar": ClassVar, "torch": torch}, monkeypatch)
-    native_layout = definitions("references/vllm-v0.30.0/vllm/v1/kv_cache_layout.py", "vllm.v1.kv_cache_layout",
+    native_layout = definitions(VLLM + "v1/kv_cache_layout.py", "vllm.v1.kv_cache_layout",
                                 {"KVCacheLayout"}, {"Enum": Enum}, monkeypatch)
     backend = load_our_module("oscar_ascend.integration.backend", monkeypatch)
     monkeypatch.setattr(backend, "require_runtime", lambda: NS(config={"experimental_current_only": True}))

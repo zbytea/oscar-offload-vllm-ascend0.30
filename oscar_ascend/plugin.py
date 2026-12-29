@@ -826,6 +826,7 @@ def _patch_mtp_proposer(module: ModuleType) -> None:
             parameters = tuple(inspect.signature(original).parameters)[1:]  # exclude self
             common_index = parameters.index("common_attn_metadata") if "common_attn_metadata" in parameters else None
             rejected_index = parameters.index("num_rejected_tokens_gpu") if "num_rejected_tokens_gpu" in parameters else None
+            scheduler_index = parameters.index("scheduler_output") if "scheduler_output" in parameters else None
             native_corrects_lengths = "num_speculative_tokens" in parameters
 
             def wrapped(proposer, *args, **kwargs):
@@ -836,8 +837,10 @@ def _patch_mtp_proposer(module: ModuleType) -> None:
                     "common_attn_metadata", args[common_index] if common_index is not None and common_index < len(args) else None)
                 rejected = None if dummy else kwargs.get(
                     "num_rejected_tokens_gpu", args[rejected_index] if rejected_index is not None and rejected_index < len(args) else None)
+                scheduled = None if dummy else kwargs.get(
+                    "scheduler_output", args[scheduler_index] if scheduler_index is not None and scheduler_index < len(args) else None)
                 with native_draft_scope(proposer, dummy=dummy, common=common, rejected_tokens=rejected,
-                                        native_corrects_lengths=native_corrects_lengths):
+                                        native_corrects_lengths=native_corrects_lengths, scheduler_output=scheduled):
                     return original(proposer, *args, **kwargs)
             return wrapped
         return decorate
