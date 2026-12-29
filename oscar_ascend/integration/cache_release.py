@@ -6,6 +6,11 @@ from math import prod
 from .runtime_api import OscarReadinessError
 
 
+# An invalid (negative) int64 token offset that reads as signed zeros through
+# both the BF16 V view and the second GDN state. All-one bytes would be NaNs.
+PAIRED_INVALID_TAG = -(1 << 63)
+
+
 def init_release_zero_meta(runner, original, layers):
     """#127/#128: OSCAR exposes physical pages, not native kernel subblocks.
 
@@ -15,6 +20,11 @@ def init_release_zero_meta(runner, original, layers):
     components = []
     blocks = runner.kv_cache_config.num_blocks
     for name, state in layers.items():
+        if getattr(getattr(state, "spec", None), "paired_gdn", False):
+            slabs = _page_slabs(state.raw, blocks, state.spec.layout, paired_gdn=True)
+            components.extend((slab, 0) for slab in slabs)
+            components.append((state.window_tags, PAIRED_INVALID_TAG))
+            continue
         if getattr(state, "native_kv", None) is not None:
             # Native aliases consume bytes beyond INT2 payload and exact rows.
             # Never clear gaps by flattening strided views across page IDs.
@@ -43,7 +53,7 @@ def init_release_zero_meta(runner, original, layers):
 def zero_release_cache_blocks(runner, block_ids, original):
     """Clear only allocated physical pages, before offload restore/forward.
 
-    #37-49/#127/#128: preserve other pages and GDN slabs; invalidate exact
+    #37-49/#127/#128: preserve other pages and invalidate exact
     tags on reuse. Tensor addresses stay fixed and work stays on native stream.
     """
     components = getattr(runner, "_oscar_zero_components", ())
@@ -60,8 +70,8 @@ def zero_release_cache_blocks(runner, block_ids, original):
     native_ids = getattr(runner, "_oscar_native_zero", ())
     for tensor, fill in components:
         for page_id in unique_ids:
-            # All-one tag bytes decode as NaNs through a BF16 V alias.
-            if fill == -1 and page_id in native_ids:
+            # BF16 pages have no tag field; leave their V bytes zero.
+            if fill < 0 and page_id in native_ids:
                 continue
             page = tensor[page_id]
             if fill == 0:
@@ -149,19 +159,66 @@ def shared_cache_views(config, specs, allocate):
     return {name: owners[start] for name, start in placements.items()}
 
 
-def physical_copy_segments(raw, blocks, geometry):
-    """Expose each distinct conv/SSM/padding slab once to native block copies."""
+def _page_slabs(owner, blocks, geometry, *, paired_gdn):
+    """Each slab is indexed independently by the scheduler's physical ID."""
+    conv, ssm, pad = geometry.conv_bytes, geometry.ssm_bytes, geometry.native_padding_bytes
+    if paired_gdn:
+        if conv % 2 or pad != ssm:
+            raise OscarReadinessError("paired GDN needs two equal conv and two equal SSM slabs")
+        # Combining both conv slabs into one row would cross block IDs.
+        widths = (conv // 2, conv // 2, ssm, ssm)
+    else:
+        widths = (conv, ssm, pad)
+    if owner.numel() != blocks * sum(widths):
+        raise OscarReadinessError("native cache slice does not match the physical page geometry")
     segments = []
-    for owner in {id(owner): owner for owner in raw.values()}.values():
-        start = 0
-        for length in (geometry.conv_bytes, geometry.ssm_bytes, geometry.native_padding_bytes):
-            if length:
-                span = blocks * length
-                segments.append(owner.narrow(0, start, span).view(blocks, length))
-                start += span
-        if start != owner.numel():
-            raise OscarReadinessError("native cache slice does not match the physical page geometry")
+    start = 0
+    for width in widths:
+        if width:
+            span = blocks * width
+            segments.append(owner.narrow(0, start, span).view(blocks, width))
+            start += span
     return segments
+
+
+def physical_copy_segments(raw, blocks, geometry, *, paired_gdn=False):
+    """Expose each distinct conv/SSM/padding slab once to native block copies."""
+    owners = {id(owner): owner for owner in raw.values()}
+    return [slab for owner in owners.values()
+            for slab in _page_slabs(owner, blocks, geometry, paired_gdn=paired_gdn)]
+
+
+def _paired_state_views(config, raw, specs, layout):
+    """Pair same-group layers sharing a descriptor offset, using native state shapes.
+
+    Distinct groups allocate disjoint physical IDs, so the lane count starts
+    at zero in each group. This also handles the original unmerged warmup
+    groups, which use only lane zero of each owner.
+    """
+    from vllm.utils.torch_utils import get_dtype_size
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    states = {}
+    for group in config.kv_cache_groups:
+        lanes = {}
+        for name in group.layer_names:
+            spec = specs[name]
+            if not isinstance(spec, MambaSpec):
+                continue
+            owner = raw[name]
+            key = owner.data_ptr()
+            lane = lanes.get(key, 0)
+            if lane >= 2 or name in states:
+                raise OscarReadinessError(f"{name}: overlapping GDN states in one cache group")
+            lanes[key] = lane + 1
+            slabs = _page_slabs(owner, config.num_blocks, layout, paired_gdn=True)
+            tensors = []
+            for slab, shape, dtype in zip((slabs[lane], slabs[lane + 2]), spec.shapes, spec.dtypes, strict=True):
+                if prod(shape) * get_dtype_size(dtype) != slab.shape[1]:
+                    raise OscarReadinessError(f"{name}: GDN state differs from paired slab size")
+                tensors.append(slab.view(dtype).view(config.num_blocks, *shape))
+            states[name] = tensors
+    return states
 
 
 def allocate_release_cache(runner, config, provider=None):
@@ -194,6 +251,11 @@ def allocate_release_cache(runner, config, provider=None):
     full = [spec for spec in specs.values() if isinstance(spec, OscarFullAttentionSpec)]
     if not full or not all(isinstance(spec, (MambaSpec, OscarFullAttentionSpec)) for spec in specs.values()):
         raise OscarReadinessError("target shared cache pool contains an undeclared cache spec or no FULL layer")
+    paired = getattr(full[0], "paired_gdn", False)
+    if any(getattr(spec, "paired_gdn", False) != paired for spec in full):
+        raise OscarReadinessError("inconsistent paired GDN layout across FULL layers")
+    if paired and transfer is not None:
+        raise OscarReadinessError("paired GDN layout requires a local cache")
 
     def allocate(size):
         if transfer is not None:
@@ -203,7 +265,7 @@ def allocate_release_cache(runner, config, provider=None):
     raw = shared_cache_views(config, specs, allocate)
     layout = full[0].layout
     runner._oscar_physical_copy_segments = physical_copy_segments(
-        raw, config.num_blocks, getattr(layout, "native", layout))
+        raw, config.num_blocks, getattr(layout, "native", layout), paired_gdn=paired)
     runner.hybrid_with_attn_and_mamba = True
     if transfer is not None:
         provider._offload_runner = runner
@@ -212,6 +274,10 @@ def allocate_release_cache(runner, config, provider=None):
 
 def reshape_release_states(runner, native_reshape, config, raw, *args, **kwargs):
     """Select native contiguous GDN state views within the provider's GDN-only callback."""
+    for group in config.kv_cache_groups:
+        spec = getattr(group.kv_cache_spec, "first_spec", group.kv_cache_spec)
+        if getattr(spec, "paired_gdn", False):
+            return _paired_state_views(config, raw, runner._get_layer_kv_cache_specs(config), spec.layout)
     hybrid = runner.hybrid_with_attn_and_mamba
     runner.hybrid_with_attn_and_mamba = False
     try:

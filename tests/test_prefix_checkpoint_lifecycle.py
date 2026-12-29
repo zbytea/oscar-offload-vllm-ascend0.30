@@ -117,16 +117,17 @@ def lifecycle(monkeypatch):
         scheduler.requests[request.request_id] = request
         return request
 
-    def complete(frame, accepted=3):
+    def complete(frame, accepted=3, *, prefill_chunks=None):
         keys = list(frame.num_scheduled_tokens)
         sampled = []
         for key in keys:
             request = scheduler.requests.get(key)
-            if request is None or request.is_prefill_chunk:
+            if request is None or (request.is_prefill_chunk if prefill_chunks is None else key in prefill_chunks):
                 sampled.append([])
             else:
                 drafts = frame.scheduled_spec_decode_tokens.get(key, ())
-                sampled.append([777] * (1 + min(accepted, len(drafts))))
+                count = accepted(key) if callable(accepted) else accepted
+                sampled.append([777] * (1 + min(count, len(drafts))))
         frame.num_invalid_spec_tokens = 0
         runner = NS(sampled_token_ids=sampled, logprobs=None, prompt_logprobs_dict={},
             pooler_output=None, num_nans_in_logits=None, kv_connector_output=None, ec_connector_output=None,

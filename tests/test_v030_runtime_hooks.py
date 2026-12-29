@@ -70,8 +70,9 @@ def test_release_native_graph_and_cache_hooks(monkeypatch, mode):
     assert _invoke(runner, force_uniform_decode=True)[0] is Mode.FULL
     runner.input_batch.num_computed_tokens_cpu[0] = 32768
     assert _invoke(runner)[0] is Mode.FULL
-    assert runner._allocate_kv_cache_tensors(42) == ("release", 42)
-    assert runner._reshape_kv_cache_tensors(42, "raw", kernel_block_sizes=[128]) == {"oscar": ("raw", [128])}
+    cache_plan = NS(kv_cache_groups=[NS(kv_cache_spec=NS(mamba_cache_mode=mode))])
+    assert runner._allocate_kv_cache_tensors(cache_plan) == ("release", cache_plan)
+    assert runner._reshape_kv_cache_tensors(cache_plan, "raw", kernel_block_sizes=[128]) == {"oscar": ("raw", [128])}
     assert runner.hybrid_with_attn_and_mamba
     step = NS(kv_cache_block_copies=[(2, 3)])
     runner._update_states(step)

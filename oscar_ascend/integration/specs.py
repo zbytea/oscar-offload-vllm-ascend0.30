@@ -33,11 +33,15 @@ class OscarFullAttentionSpec(FullAttentionSpec):
     metadata_block_view: bool = False
     request_window_storage: bool = False
     metadata_bytes: int = 2
+    paired_gdn: bool = False
 
     def __post_init__(self):
         super().__post_init__()
         if type(self.request_window_storage) is not bool:
             raise ValueError("request_window_storage must be boolean")
+        if self.paired_gdn and (self.request_window_storage or
+                                self.native_page_size_bytes != self.conv_bytes + 2 * self.ssm_bytes):
+            raise ValueError("paired GDN requires two state slabs and two convolution slabs")
         if self.sliding_window is not None or self.attention_chunk_size is not None:
             raise ValueError("OscarFullAttentionSpec represents full causal attention")
         if int(self.kv_quant_mode) != 0:
@@ -107,6 +111,40 @@ def register_oscar_spec() -> None:
         kvcache_spec_cls=OscarFullAttentionSpec,
         manager_class=FullAttentionManager,
         uniform_type_base_spec=OscarFullAttentionSpec)
+
+
+def pair_gdn_specs(specs, config):
+    """Budget a second conv state before vLLM computes the shared block count.
+
+    Restrict placement to the validated standalone TP4 layout. In particular,
+    the offload connector's manifests and layer offsets stay unchanged.
+    The GDN tensor shapes, token alignment and FULL payload are unchanged.
+    """
+    parallel = config.parallel_config
+    if (config.kv_transfer_config is not None or parallel.tensor_parallel_size != 4
+            or parallel.pipeline_parallel_size != 1 or not config.cache_config.enable_prefix_caching):
+        return specs
+    full = [s for s in specs.values() if isinstance(s, OscarFullAttentionSpec)]
+    states = [s for s in specs.values() if isinstance(s, MambaSpec)]
+    if (len(specs) != 65 or len(full) != 17 or len(states) != 48
+            or any(s != full[0] for s in full) or any(s != states[0] for s in states)):
+        return specs
+    kv, gdn = full[0], states[0]
+    if (kv.request_window_storage or kv.num_kv_heads != 1 or kv.head_size != 256
+            or kv.block_size != 2304 or gdn.block_size != 768 or gdn.mamba_cache_mode != "align"
+            or gdn.num_speculative_blocks != 3 or gdn.num_prefill_checkpoint_blocks
+            or kv.conv_bytes != 30720 or kv.ssm_bytes != 393216
+            or kv.layout.native_padding_bytes != kv.ssm_bytes):
+        return specs
+    # One owner: [conv0][conv1][SSM0 / packed / K][SSM1 / window / V].
+    # conv_bytes on a FULL spec is the offset per block, not a GDN shape.
+    size = 2 * (kv.conv_bytes + kv.ssm_bytes)
+    return {
+        name: (replace(spec, conv_bytes=2 * kv.conv_bytes, native_page_size_bytes=size,
+                       page_size_padded=size, paired_gdn=True)
+               if isinstance(spec, OscarFullAttentionSpec) else replace(spec, page_size_padded=size))
+        for name, spec in specs.items()
+    }
 
 
 def transform_native_specs(native_specs: dict, *, request_windows: bool = False, metadata_bytes: int = 2) -> dict:

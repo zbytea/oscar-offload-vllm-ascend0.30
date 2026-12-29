@@ -15,7 +15,7 @@ from test_prefix_caching import _coordinator_with_hashing
 from test_prefix_checkpoint_integration import configure_scheduler, standalone_split
 
 
-def _setup(mp, pool_size, strategy):
+def _setup(mp, pool_size, strategy, *, paired=False):
     native = native_specs.__wrapped__(mp)
     interface, ours, _ = native
     convert = ours.transform_native_specs
@@ -31,6 +31,16 @@ def _setup(mp, pool_size, strategy):
 
     mp.setattr(ours, "transform_native_specs", real_specs)
     grouped = native_groups.__wrapped__(native, mp, NS(param=True))
+    if paired:
+        from oscar_ascend.integration.paired_gdn import regroup
+        _, _, _, utils, config, groups = grouped
+        config.parallel_config.tensor_parallel_size = 4
+        config.parallel_config.pipeline_parallel_size = 1
+        specs = {name: g.kv_cache_spec for g in groups for name in g.layer_names}
+        paired_specs = ours.pair_gdn_specs(specs, config)
+        grouped = (*grouped[:-1], utils.get_kv_cache_groups(config, paired_specs))
+        plan = utils.get_kv_cache_config_from_groups
+        mp.setattr(utils, "get_kv_cache_config_from_groups", lambda *args: regroup([plan(*args)])[0])
     original = _coordinator_with_hashing(grouped, mp)
     cache = type(original)(replace(original.kv_cache_config, num_blocks=pool_size),
         max_model_len=262144, use_eagle=True, enable_caching=True,

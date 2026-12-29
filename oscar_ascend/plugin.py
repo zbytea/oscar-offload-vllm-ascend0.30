@@ -455,11 +455,19 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                 _patch_prefix_checkpoint_coordinator(type(coordinator))
                 coordinator._oscar_prefix_checkpoint_leases = PrefixCheckpointLeases(coordinator, policy)
                 _prefix_checkpoint_leases.add(coordinator._oscar_prefix_checkpoint_leases)
+                packed = any(getattr(m.kv_cache_spec, "paired_gdn", False)
+                             for m in coordinator.single_type_managers)
+                if packed:
+                    leases = coordinator._oscar_prefix_checkpoint_leases
+                    if connector is not None or len(leases.managers) != 2:
+                        raise OscarHookConflictError("paired GDN requires two standalone state groups")
+                    leases.enable_pressure_reclaim()
                 print("[oscar] PREFIX_CHECKPOINT_FIX "
                       f"joint_tokens={policy.alignment_tokens} "
                       f"gdn_tokens={policy.state_block_tokens} "
-                      "terminal=native_full_lookup low_budget=native_state_blocks "
-                      "retention=active_prompt_checkpoint_v1",
+                      "terminal=native_full_lookup low_budget=native_state_blocks " +
+                      (f"retention=pressure_aware gdn_groups=2x24 pool_blocks={coordinator.block_pool.num_gpu_blocks}"
+                       if packed else "retention=active_prompt_checkpoint_v1"),
                       flush=True)
             return result
         return wrapped
@@ -945,6 +953,21 @@ def _patch_compiler_cache(module):
     _patch(module.AscendCompiler, "load", checked_load)
 
 
+def _patch_cache_planning(module):
+    if not _read_target_config().get("mixed_length"):
+        return
+
+    def plan(original):
+        def wrapped(*args, **kwargs):
+            # v0.30 computes the minimum rank budget and tensor placements
+            # before splitting the scheduler and worker copies of the plan.
+            from .integration.paired_gdn import regroup
+            return regroup(original(*args, **kwargs))
+        return wrapped
+
+    _patch(module, "get_kv_cache_configs", plan)
+
+
 def _patch_request(module):
     config = _read_target_config()
     if not config.get("mixed_length"):
@@ -976,6 +999,7 @@ def _patch_new_request_data(module):
 
 
 _callbacks = {
+    "vllm.v1.engine.core": _patch_cache_planning,
     "vllm.v1.request": _patch_request,
     "vllm.v1.core.sched.output": _patch_new_request_data,
     "vllm_ascend.compilation.compiler_interface": _patch_compiler_cache,
