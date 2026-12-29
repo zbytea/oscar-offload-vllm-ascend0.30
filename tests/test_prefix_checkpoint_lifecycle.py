@@ -18,6 +18,7 @@ import pytest
 from reference_paths import VLLM
 from oscar_ascend import plugin
 from test_bounded_whole_prefill_native import FixtureBase, Request, STATUS
+from test_offload_native_bridge import bridge_module
 from test_prefix_checkpoint_integration import configure_scheduler
 from test_prefix_checkpoint_retention import _setup
 from test_runtime_native import definitions
@@ -317,3 +318,55 @@ def test_abort_during_overlapping_steps_releases_checkpoint_at_last_fence(lifecy
     assert not scheduler.deferred_frees
     assert all(block.ref_cnt == 0 for block in blocks)
     assert h.cache.block_pool.get_num_free_blocks() == h.cache.kv_cache_config.num_blocks - 1
+
+
+@pytest.mark.parametrize("prompt,native", [(16383, True), (16500, False)])
+def test_running_twins_publish_one_tp4_checkpoint(lifecycle, bridge_module, monkeypatch, tmp_path,
+                                                  prompt, native):
+    import test_offload_pc_and_ssd_fixes as offload
+    from oscar_ascend.integration.mixed_length import install_scheduler, pin_request
+
+    # Use the isolated connector import and the same rank-major receipt
+    # aggregation as the connector tests. Bind it to the native scheduler.
+    monkeypatch.setattr(offload, "_load_connector_module", lambda: bridge_module)
+    store = offload._DirStoreBackedMemory(tmp_path)
+    _, connector, _, _, _, publish = offload.TestOffloadPCAndSSDFixes()._build_scheduler_connector(
+        store, world_size=4)
+    scheduler = lifecycle.scheduler
+    scheduler.parallel_config.tensor_parallel_size = 4
+    scheduler.scheduler_config.long_prefill_token_threshold = 768
+    scheduler.vllm_config.kv_transfer_config = NS(is_kv_consumer=True, is_kv_producer=True)
+    scheduler.connector = connector
+    scheduler.connector_prefix_cache_stats = None
+    monkeypatch.setitem(scheduler.schedule.__func__.__globals__, "KVConnectorBlockState", NS)
+    connector.geometry[0]["native_block_size"] = 768
+    connector.supports_divergent_local_hybrid_hits = False
+    connector.get_kv_connector_stats = lambda: None
+    connector.take_events = lambda: ()
+    connector.scheduler_state = None
+    connector.bind_scheduler(scheduler)
+    install_scheduler(scheduler)
+    for rid in ("a", "b"):
+        request = LifecycleRequest(rid, prompt=prompt)
+        request.cache_salt = None
+        pin_request(request)
+        request.block_hashes = offload._make_block_hashes(request.cache_salt.encode(), prompt // 768)
+        lifecycle.add(request)
+
+    # The first 768 tokens do not publish a joint 2304-token checkpoint.
+    # Both requests enter the batch before the GDN same-step barrier applies.
+    for end in range(768, 16129, 768):
+        frame = scheduler.schedule()
+        assert frame.num_scheduled_tokens == {"a": 768, "b": 768}
+        meta = frame.kv_connector_metadata
+        if end < 16128:
+            assert not meta.prefixes
+        lifecycle.complete(frame)
+        connector.scheduler_state.after_output(frame)
+
+    plan, = meta.prefixes
+    assert (plan.request_id, plan.committed_tokens, plan.native) == ("a", 16128, native)
+    assert plan.generation == meta.generations["a"] != meta.generations["b"]
+    publish(meta)
+    assert len(store.manifests) == 1
+    assert not connector._prefix_publications

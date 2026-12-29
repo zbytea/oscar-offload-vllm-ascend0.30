@@ -659,18 +659,24 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     self._hash_block_size(), include_page_hashes=True))
                 published_ends[rid] = (gen, end)
         if prefixes:
-            indexed = [(self._prefix_index_key(plan.base_key), plan) for plan in prefixes]
-            present = self._present_prefix_indices(key for key, _ in indexed)
-            complete = {}
-            for key, plan in indexed:
-                identity = (key, plan.committed_tokens)
-                if key in present and identity not in complete:
-                    complete[identity] = self._read_complete_prefix(key, plan) is not None
-            # This is cache-write deduplication, not a promised restore. A later
-            # lookup revalidates every TP payload if the retained set is evicted.
-            before_dedup = len(indexed)
-            prefixes = [plan for key, plan in indexed
-                        if not complete.get((key, plan.committed_tokens), False)]
+            # A cold index can have multiple producers in one step. Pick the
+            # same source request on every TP rank before dispatching writes.
+            # The index includes the current view and the KV representation.
+            before_dedup = len(prefixes)
+            indexed = {}
+            for plan in prefixes:
+                key = self._prefix_index_key(plan.base_key)
+                first = indexed.setdefault(key, plan)
+                if first is not plan and (
+                    first.base_key != plan.base_key or first.native != plan.native
+                    or first.committed_tokens != plan.committed_tokens
+                    or first.page_hashes != plan.page_hashes
+                ):
+                    raise OffloadLifecycleError("inconsistent shared prefix publication plans")
+            # Never cache misses across steps. Eviction still requires new writes.
+            present = self._present_prefix_indices(indexed)
+            prefixes = [plan for key, plan in indexed.items()
+                        if key not in present or self._read_complete_prefix(key, plan) is None]
             stats = self._get_pc_stats()
             stats["prefixes_scheduled"] += len(prefixes)
             stats["prefixes_deduped"] += before_dedup - len(prefixes)

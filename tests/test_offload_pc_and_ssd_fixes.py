@@ -8,7 +8,6 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import importlib
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -196,7 +195,9 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
         connector.bind_scheduler(scheduler)
 
         def simulate_worker_publish(meta):
-            receipts = []
+            # The v0.30 worker returns all plans of a rank together. Aggregation
+            # is rank-major, so duplicate plans can conflict before TP completes.
+            by_rank = [[] for _ in range(world_size)]
             for plan in meta.prefixes:
                 index_key = connector._prefix_index_key(plan.base_key, meta.prefix_view)
                 data_plan = replace(
@@ -206,15 +207,63 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
                 keys = expected_keys(connector.namespace, world_size, data_plan, connector.geometry)
                 store.put_payloads(keys)
                 for rank in range(world_size):
-                    receipts.append(
+                    by_rank[rank].append(
                         conn_mod.PrefixReceipt(
                             index_key, replace(data_plan, block_ids=()), rank, meta.prefix_view
                         )
                     )
-            worker_meta = conn_mod.OscarOffloadWorkerMetadata(prefixes=tuple(receipts))
+            worker_meta = conn_mod.OscarOffloadWorkerMetadata()
+            for receipts in by_rank:
+                worker_meta = worker_meta.aggregate(
+                    conn_mod.OscarOffloadWorkerMetadata(prefixes=tuple(receipts)))
             connector.update_connector_output(NS(kv_connector_worker_meta=worker_meta, finished_recving=()))
 
         return conn_mod, connector, scheduler, requests, blocks, simulate_worker_publish
+
+    def test_tp4_same_step_cold_prefix_has_one_producer_per_content_and_format(self):
+        for routes, shared, expected in (
+            ((True, True), True, 1), ((False, False), True, 1),
+            ((True, False), True, 2), ((True, True), False, 2),
+        ):
+            with self.subTest(routes=routes, shared=shared), tempfile.TemporaryDirectory() as tmpdir:
+                store = _DirStoreBackedMemory(Path(tmpdir))
+                _, connector, _, requests, blocks, publish = self._build_scheduler_connector(store)
+                connector.geometry[0]["native_block_size"] = 768
+                for i, native in enumerate(routes):
+                    rid = str(i)
+                    hashes = _make_block_hashes(b"shared" if shared else rid.encode(), 21)
+                    req = _make_request(rid, 16383 if native else 16500, hashes, num_computed_tokens=13824)
+                    req._oscar_native = native
+                    requests[rid] = req
+                    start = 100 * i + 1
+                    blocks[rid] = (tuple(range(start, start + (21 if native else 7))),
+                                   tuple(range(start + 30, start + 51)))
+                step = connector.build_connector_meta(NS(
+                    num_scheduled_tokens={"0": 2304, "1": 2304}, scheduled_spec_decode_tokens={}))
+                self.assertEqual(len(step.prefixes), expected)
+                self.assertEqual(step.prefixes[0].block_ids, blocks["0"])
+                self.assertEqual(connector._get_pc_stats()["prefixes_deduped"], 2 - expected)
+                publish(step)
+                self.assertEqual(len(store.manifests), expected)
+                self.assertEqual(connector._get_pc_stats()["prefixes_published"], expected)
+                self.assertFalse(connector._prefix_publications)
+                for rid, req in requests.items():
+                    reader = _make_request("read-" + rid, req.num_prompt_tokens, req.block_hashes)
+                    reader._oscar_native = req._oscar_native
+                    self.assertEqual(connector.get_num_new_matched_tokens(reader, 0), (16128, True))
+
+    def test_same_index_with_inconsistent_page_hashes_fails_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = _DirStoreBackedMemory(Path(tmpdir))
+            mod, connector, _, requests, blocks, _ = self._build_scheduler_connector(store)
+            for rid in ("a", "b"):
+                requests[rid] = _make_request(rid, 5000, _make_block_hashes(b"same", 6))
+                blocks[rid] = ((1, 2), tuple(range(3, 9)))
+            requests["b"].block_hashes[2] = b"invalid intermediate hash"
+            with self.assertRaisesRegex(mod.OffloadLifecycleError, "inconsistent shared prefix"):
+                connector.build_connector_meta(NS(
+                    num_scheduled_tokens={"a": 4608, "b": 4608}, scheduled_spec_decode_tokens={}))
+            self.assertFalse(store.manifests)
 
     def test_prefix_index_key_is_slash_free_and_ssd_dir_store_safe(self):
         with tempfile.TemporaryDirectory() as tmpdir:
