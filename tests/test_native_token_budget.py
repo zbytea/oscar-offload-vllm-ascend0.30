@@ -2,8 +2,7 @@
 
 Host contracts only. Native initialize_model provides get_current_vllm_config;
 these tests verify the value reaches allocation before serving, not NPU speed.
-User stable policy freezes explicit16384/APC-off; native-budget omission remains
-available only through the explicit config/CLI mode (or old budgetless configs).
+The target selects 16384 and APC. Native-budget mode leaves APC unchanged.
 """
 import json
 import os
@@ -45,12 +44,13 @@ def native_selected():
 def assert_stable_budget(config):
     assert config["use_native_token_budget"] is False
     assert config["max_num_batched_tokens"] == 16384
-    assert config["enable_prefix_caching"] is False
+    assert config["enable_prefix_caching"] is True
     args = serve_argv(config)
     assert args[args.index("--max-num-batched-tokens") + 1] == "16384"
     assert args.count("--max-num-batched-tokens") == 1
     assert "--scheduler-cls" not in args
-    assert "--no-enable-prefix-caching" in args
+    assert "--enable-prefix-caching" in args
+    assert "--no-enable-prefix-caching" not in args
     return args
 
 
@@ -101,7 +101,8 @@ def test_old_generated_whole_configs_restore_base16384_and_remove_owned_schedule
 def test_standard_variants_keep_stable_explicit_budget(variant):
     config = variant_config({**target(), "use_native_token_budget": False,
                              "max_num_batched_tokens": 16384}, variant)
-    assert_stable_budget(config)
+    args = assert_stable_budget(config)
+    assert ("--kv-transfer-config" in args) == (variant in (None, "candidate"))
 
 
 @pytest.mark.parametrize("variant", [None, "candidate", "baseline", "native"])
@@ -111,7 +112,7 @@ def test_explicit_native_budget_mode_omits_argument_in_each_variant(variant):
     assert "max_num_batched_tokens" not in config
     assert "--max-num-batched-tokens" not in serve_argv(config)
     assert "--scheduler-cls" not in serve_argv(config)
-    assert config["enable_prefix_caching"] is False
+    assert config["enable_prefix_caching"] is True
 
 
 @pytest.mark.parametrize("override", [
@@ -157,25 +158,17 @@ def test_every_install_phase_and_service_receive_frozen_stable_config(monkeypatc
         check(env)
         if "--config" in command:
             assert command[command.index("--config") + 1] == env["OSCAR_TARGET_CONFIG"]
+        if name == "serve":
+            assert command[-2:] == ["--config", env["OSCAR_TARGET_CONFIG"]]
+            assert "tools.target_cli" in command
         seen.append(name)
         return PhaseResult(name, command, 0, 0.0, False, False, str(logs / name), True)
 
-    class Started(Exception):
-        pass
-
-    def launch(executable, command, env):
-        config = check(env)
-        assert seen == list(install_serve.BUILD_PHASES)
-        assert command[-1] == env["OSCAR_TARGET_CONFIG"]
-        assert_stable_budget(config)
-        raise Started
-
     monkeypatch.setattr(install_serve, "run_phase", phase)
-    monkeypatch.setattr(install_serve.os, "execvpe", launch)
-    with pytest.raises(Started):
-        install_serve.main(["--config", str(path), "--log-dir", str(logs),
-                            "--variant", "candidate"] +
-                           (["--rear-cards"] if rear else []))
+    assert install_serve.main(["--config", str(path), "--log-dir", str(logs),
+                               "--variant", "candidate"] +
+                              (["--rear-cards"] if rear else [])) == 0
+    assert seen == [*install_serve.BUILD_PHASES, "serve"]
     assert path.read_bytes() == before
 
 
@@ -193,7 +186,8 @@ def test_fixed_shell_entrypoints_keep_stable_budget_without_extra_option(tmp_pat
     runtime = plan["runtime_selection"]
     assert runtime["token_budget_source"] == "explicit"
     assert runtime["max_num_batched_tokens"] == 16384 and runtime["scheduler_cls"] is None
-    assert runtime["prefix_caching"] is False
+    assert runtime["prefix_caching"] is True
+    assert runtime["kv_offload"]["enabled"] is True
     assert runtime["optimizations"]["whole_prefill"] is False
     assert not runtime["optimizations"].get("bounded_whole_prefill", False)
     assert runtime["optimizations"]["decode_bundle"] is True
@@ -215,7 +209,8 @@ def test_explicit_native_budget_shell_mode_remains_available(tmp_path, script, o
     runtime = json.loads(result.stdout)["runtime_selection"]
     assert runtime["token_budget_source"] == "native"
     assert runtime["max_num_batched_tokens"] is None and runtime["scheduler_cls"] is None
-    assert runtime["prefix_caching"] is False
+    assert runtime["prefix_caching"] is True
+    assert runtime["kv_offload"]["enabled"] is True
     assert all(runtime["optimizations"][name] for name in
                ("hybrid_l1_decode", "c16_l1_reuse", "c4_member_pipeline"))
     assert not (tmp_path / "unused").exists()
@@ -242,13 +237,13 @@ def test_observe_candidate_gates_and_service_share_stable_effective_config(monke
         assert "--scheduler-cls" not in serve_argv(config)
 
     gates = ("_preflight", "_official_attention_gate",
-             "_mixed_prepare_reuse_gate", "_current_only_gate",
+             "_mixed_prepare_reuse_gate", "_prefix_cache_gate", "_current_only_gate",
              "_first_mtp_current_gate", "_mixed_decode_split_gate")
     for name in gates:
         def gate(path, config, env, *_args, name=name):
             check(path, config, env); seen.append(name)
         monkeypatch.setattr(observe_serve, name, gate)
-    for name in ("_prefix_cache_gate", "_bf16_attention_gate", "_striped_cache_gate", "_c16_member_pipeline_gate", "_request_window_gate",
+    for name in ("_bf16_attention_gate", "_striped_cache_gate", "_c16_member_pipeline_gate", "_request_window_gate",
                  "_candidate_gate", "_fast_unpack_gate", "_mixed_optimization_gate",
                  "_c4_member_pipeline_gate", "_c16_l1_reuse_gate", "_decode_bundle_gate",
                  "_mdl_decode_gate", "_hybrid_l1_decode_gate"):

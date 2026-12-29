@@ -22,7 +22,8 @@ def test_shared_target_argv_env_and_default_invariants(enabled):
     assert ("--enforce-eager" in argv) is enabled
     assert env.get("OSCAR_GUARD_HOST_SYNC") == ("1" if enabled else None)
     assert "--enable-prefix-caching" in argv
-    assert "--max-num-batched-tokens" not in argv and "--scheduler-cls" not in argv
+    assert argv[argv.index("--max-num-batched-tokens") + 1] == "16384"
+    assert "--scheduler-cls" not in argv
     assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0,1,2,3"
     assert argv[argv.index("--port") + 1] == "8989"
     assert json.loads(argv[argv.index("--speculative_config") + 1])["enforce_eager"] is True
@@ -43,40 +44,34 @@ def test_both_optional_plans_select_same_service_mode(entry, tmp_path, capsys):
     plan = json.loads(capsys.readouterr().out)
     assert plan["diagnose_trap"] is True
     assert "--enforce-eager" in plan["vllm_argv"]
-    assert plan["runtime_selection"]["token_budget_source"] == "native"
+    assert plan["runtime_selection"]["token_budget_source"] == "explicit"
     assert not (tmp_path / "uncreated").exists()
 
 
-def test_direct_install_exec_receives_diagnostic_config_and_env(monkeypatch, tmp_path):
+def test_direct_install_serve_receives_diagnostic_config_and_env(monkeypatch, tmp_path):
     source = tmp_path / "target.json"
-    source.write_text(json.dumps(config()))
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}))
+    source.write_text(json.dumps(dict(config(), model=str(model))))
     original = source.read_bytes()
     seen = []
 
-    def build(name, command, *, env, **kwargs):
+    def phase(name, command, *, env, **kwargs):
         selected = json.loads(Path(env["OSCAR_TARGET_CONFIG"]).read_text())
         assert selected["diagnose_guard"] is True
         assert env["OSCAR_GUARD_HOST_SYNC"] == "1"
+        if name == "serve":
+            assert env["OSCAR_TARGET_CONFIG"] == command[-1]
+            assert "--enforce-eager" in target_cli.serve_argv(selected)
+            assert selected["experimental_mdl_decode"] is True
         seen.append(name)
         return PhaseResult(name, command, 0, 0.0, False, False, str(tmp_path / name), True)
 
-    class Served(Exception):
-        pass
-
-    def launch(_executable, command, env):
-        selected = json.loads(Path(command[-1]).read_text())
-        assert env["OSCAR_TARGET_CONFIG"] == command[-1]
-        assert env["OSCAR_GUARD_HOST_SYNC"] == "1"
-        assert "--enforce-eager" in target_cli.serve_argv(selected)
-        assert selected["experimental_mdl_decode"] is True
-        assert seen == list(install_serve.BUILD_PHASES)
-        raise Served
-
-    monkeypatch.setattr(install_serve, "run_phase", build)
-    monkeypatch.setattr(install_serve.os, "execvpe", launch)
-    with pytest.raises(Served):
-        install_serve.main(["--config", str(source), "--log-dir", str(tmp_path / "run"),
-                            "--variant", "candidate", "--diagnose-trap"])
+    monkeypatch.setattr(install_serve, "run_phase", phase)
+    assert install_serve.main(["--config", str(source), "--log-dir", str(tmp_path / "run"),
+                               "--variant", "candidate", "--diagnose-trap"]) == 0
+    assert seen == [*install_serve.BUILD_PHASES, "serve"]
     assert source.read_bytes() == original
     status = json.loads((tmp_path / "run/status.json").read_text())
     assert status["performance_acceptance"] == "invalid_diagnostic"

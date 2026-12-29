@@ -1,16 +1,15 @@
-"""Archive #34/#36/#37-49/#142/#157: native discard-to-later-MTP evidence.
+"""Host contracts for v0.30 discard handling, MTP rejection and later drafts.
 
-Compile the pinned native proposer methods unchanged. The runner publication
-block is an unchanged AST slice of _prepare_inputs, not a reimplemented mask.
-Only CPU NumPy buffer transport is substituted with torch in this host harness
-(the local test environment has no NumPy). This does not validate NPU, Triton,
-actual graph execution or the unobserved error code in the #157 target log.
+Use the pinned proposer's methods and the runner's publication statements
+with CPU copies of device buffers. No NPU, Triton or graph execution.
 """
 import ast
 import copy
+from contextlib import contextmanager
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -18,44 +17,22 @@ from oscar_ascend.integration.draft_discard import native_draft_scope
 from test_first_draft_current_only import builder as make_builder
 from test_first_draft_padded_native import Common
 from test_later_draft_slots import _prepare_status
+from reference_paths import ASCEND
 from test_runtime_native import definitions
 
 
 class _Buffer:
     def __init__(self, values):
-        self.np = torch.as_tensor(values).clone()
-        self.gpu = self.np.clone()
+        self.cpu = torch.as_tensor(values).clone()
+        self.np = self.cpu.numpy()
+        self.gpu = self.cpu.clone()
 
-    def copy_to_gpu(self, count):
-        self.gpu[:count].copy_(self.np[:count])
-
-
-class _ArrayView:
-    def __init__(self, tensor):
-        self.tensor = tensor
-
-    def __getitem__(self, index):
-        return _ArrayView(self.tensor[index])
-
-    def numpy(self):
-        return self.tensor
-
-
-class _TorchTransport:
-    def __getattr__(self, name):
-        return getattr(torch, name)
-
-    @staticmethod
-    def from_numpy(array):
-        return array
-
-
-NP = SimpleNamespace(array=lambda values, dtype=None: torch.tensor(values, dtype=dtype),
-                     int32=torch.int32, nonzero=lambda values: (torch.nonzero(values).flatten(),))
+    def copy_to_gpu(self, count=None):
+        return self.gpu[:count].copy_(self.cpu[:count])
 
 
 def _native_discard_publisher():
-    path = Path(__file__).resolve().parents[1] / "references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py"
+    path = Path(__file__).resolve().parents[1] / (ASCEND + "worker/model_runner_v1.py")
     tree = ast.parse(path.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_prepare_inputs")
@@ -69,13 +46,13 @@ def _native_discard_publisher():
                and n.value.func.value.attr == "discard_request_mask")
     wrapper = ast.parse("def publish(self, scheduler_output):\n    pass\n").body[0]
     wrapper.body = fn.body[begin:end + 1]
-    ns = {"np": NP}
+    ns = {"np": np}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(path), "exec"), ns)
     return ns["publish"]
 
 
 def _native_max_seq_len_publisher():
-    path = Path(__file__).resolve().parents[1] / "references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py"
+    path = Path(__file__).resolve().parents[1] / (ASCEND + "worker/model_runner_v1.py")
     tree = ast.parse(path.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_build_attention_metadata")
@@ -89,7 +66,7 @@ def _native_max_seq_len_publisher():
 
 
 def test_native_published_max_sequence_length_bounds_async_corrected_device_lengths(monkeypatch):
-    native = definitions("references/vllm-ascend/vllm_ascend/spec_decode/utils.py", "native_maxlen_bound",
+    native = definitions(ASCEND + "spec_decode/utils.py", "native_maxlen_bound",
         {"update_num_computed_tokens_for_batch_change"}, {"torch": torch}, monkeypatch)
     publish = _native_max_seq_len_publisher()
     limit = 262144
@@ -104,7 +81,7 @@ def test_native_published_max_sequence_length_bounds_async_corrected_device_leng
         # Native async CPU mirror is either optimistic or already corrected.
         # Both feed the exact native max-sequence-length publication above.
         for cpu_lengths in (optimistic_computed + 4, actual_lengths):
-            runner = SimpleNamespace(optimistic_seq_lens_cpu=_ArrayView(cpu_lengths), max_model_len=limit)
+            runner = SimpleNamespace(optimistic_seq_lens_cpu=cpu_lengths, max_model_len=limit)
             upper = publish(runner, 2)
             assert type(upper) is int and upper >= int(actual_lengths.max())
             for index in (1, 2):
@@ -115,19 +92,59 @@ def test_native_published_max_sequence_length_bounds_async_corrected_device_leng
 
 def _native(monkeypatch):
     device = definitions(
-        "references/vllm-ascend/vllm_ascend/device/device_op.py", "discard_native_device", set(),
+        ASCEND + "device/device_op.py", "discard_native_device", set(),
         {"torch": torch}, monkeypatch, methods=[("BaseDeviceAdaptor", "index_fill")])
     states = SimpleNamespace(SpecDecoding=object(), ChunkedPrefill=object())
     modes = SimpleNamespace(FULL=object(), NONE=object())
     native = definitions(
-        "references/vllm-ascend/vllm_ascend/spec_decode/llm_base_proposer.py", "discard_native_proposer", set(),
-        {"torch": _TorchTransport(), "np": NP, "copy": copy, "HAS_TRITON": False,
+        ASCEND + "spec_decode/llm_base_proposer.py", "discard_native_proposer", set(),
+        {"torch": torch, "np": np, "copy": copy, "HAS_TRITON": False,
          "DeviceOperator": device, "AscendCommonAttentionMetadata": Common,
          "AscendAttentionState": states, "CUDAGraphMode": modes, "PADDING_SLOT_ID": -1}, monkeypatch,
         methods=[("AscendSpecDecodeBaseProposer", name) for name in (
             "prepare_next_token_ids_padded", "prepare_inputs_padded", "shallow_copy_metadata",
+            "_common_attn_metadata_for_draft_group",
             "attn_update_stack_num_spec_norm")])
+    # The step-zero verification tokens are still present at this point.
+    # Use the pinned _propose branch rather than copying its length arithmetic.
+    path = Path(__file__).resolve().parents[1] / (ASCEND + "spec_decode/llm_base_proposer.py")
+    cls = next(n for n in ast.parse(path.read_text()).body
+               if isinstance(n, ast.ClassDef) and n.name == "AscendSpecDecodeBaseProposer")
+    propose = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_propose")
+    correction, = (node for node in propose.body if isinstance(node, ast.If)
+                   and any(isinstance(x, ast.Name) and x.id == "next_step_seq_lens"
+                           and isinstance(x.ctx, ast.Store) for x in ast.walk(node)))
+    wrapper = ast.parse(
+        "def correct_later_lengths(self, common_attn_metadata, batch_size, num_rejected_tokens_gpu): pass"
+    ).body[0]
+    wrapper.body = [correction]
+    exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(path), "exec"), vars(native))
     return native, states, modes
+
+
+@contextmanager
+def _later_drafts(native, proposer, common, rejected):
+    """Bind the v0.30 proposal and run the step-zero to step-one transition."""
+    proposer.parallel_drafting = False
+    proposer.num_speculative_tokens = 3
+    proposer.sliding_window = None
+    proposer.shallow_copy_metadata = MethodType(native.shallow_copy_metadata, proposer)
+    proposer._common_attn_metadata_for_draft_group = MethodType(
+        native._common_attn_metadata_for_draft_group, proposer)
+    size = common.num_reqs
+    before = common.seq_lens.clone()
+    with native_draft_scope(proposer, common=common, rejected_tokens=rejected,
+                            native_corrects_lengths=True):
+        prepared = copy.copy(common)
+        first = proposer.seq_lens_group[0]
+        first[:size].copy_(common.seq_lens)
+        first[size:].zero_()
+        prepared.seq_lens = first[:size]
+        native.correct_later_lengths(proposer, prepared, size, rejected)
+        assert torch.equal(prepared.seq_lens, before - rejected)
+        yield prepared
+        assert torch.equal(first[:size], before)
+        assert torch.equal(common.seq_lens, before)
 
 
 @pytest.mark.parametrize("reject", [False, True])
@@ -138,7 +155,7 @@ def test_native_greedy_sampler_eos_and_zero_draft_have_valid_tokens(monkeypatch,
     This is host evidence for these methods, not a Triton execution claim.
     """
     sampler = definitions(
-        "references/vllm-ascend/vllm_ascend/sample/rejection_sampler.py", "discard_native_greedy",
+        ASCEND + "sample/rejection_sampler.py", "discard_native_greedy",
         {"rejection_greedy_sample_pytorch"}, {"torch": torch}, monkeypatch)
     native, _, _ = _native(monkeypatch)
     draft_counts = [0, 1, 2, 3]
@@ -182,20 +199,19 @@ def test_pinned_native_discard_count_anchor_and_later_slots(monkeypatch, async_s
     batch = SimpleNamespace(num_reqs=3, req_ids=req_ids,
                             num_tokens_no_spec=targets, vocab_size=1000)
     runner = SimpleNamespace(input_batch=batch, requests=requests, pcp_size=1,
-        optimistic_seq_lens_cpu=_ArrayView(lengths), discard_request_indices=_Buffer(torch.zeros(3, dtype=torch.int64)),
-        discard_request_mask=_Buffer(torch.zeros(3, dtype=torch.bool)), pcp_manager=None,
+        optimistic_seq_lens_cpu=lengths, discard_request_indices=_Buffer(torch.zeros(3, dtype=torch.int64)),
+        discard_request_mask=_Buffer(torch.zeros(3, dtype=torch.bool)), dcp_manager=None,
         actual_seq_lengths_q=[4, 8, 12], attn_state=states.SpecDecoding, decode_token_per_req=4)
     _native_discard_publisher()(runner, SimpleNamespace())
     assert runner.discard_request_mask.gpu.tolist() == [i == discard_index for i in range(3)]
 
     proposer = SimpleNamespace(runner=runner, pcp_size=1, dcp_size=1, method="mtp",
-        arange=torch.arange(16, dtype=torch.int32), token_arange_np=torch.arange(16, dtype=torch.int32),
+        arange=torch.arange(16, dtype=torch.int32), token_arange_np=np.arange(16, dtype=np.int32),
         backup_next_token_ids=_Buffer(torch.zeros(3, dtype=torch.int64)), uses_mrope=mrope,
         has_gdn=True, kernel_block_size=128, max_model_len=262144, use_compress=False,
         slot_mapping_group=[torch.full((16,), -1, dtype=torch.int32) for _ in range(3)],
         seq_lens_group=[torch.zeros(3, dtype=torch.int32) for _ in range(3)],
         query_start_loc_group=[torch.zeros(4, dtype=torch.int32) for _ in range(3)])
-    proposer.shallow_copy_metadata = MethodType(native.shallow_copy_metadata, proposer)
     sampled = torch.tensor([[11, 12, -1, -1], [21, 22, -1, -1], [31, 32, -1, -1]])
     _, counts = native.prepare_next_token_ids_padded(proposer, sampled, requests, batch,
         runner.discard_request_indices.gpu, runner.num_discarded_requests)
@@ -229,11 +245,10 @@ def test_pinned_native_discard_count_anchor_and_later_slots(monkeypatch, async_s
         used = torch.stack((used, used, used))
     group = SimpleNamespace(get_metadata_builder=lambda: builder)
     original_slots = []
-    with native_draft_scope(proposer):
-        previous = prepared
+    with _later_drafts(native, proposer, prepared, rejected) as previous:
         for draft_index in (1, 2):
             previous, metadata = native.attn_update_stack_num_spec_norm(
-                proposer, draft_index, None, previous, 3, 12, used, modes.NONE, attn_group=group)
+                proposer, draft_index, previous, 3, 12, used, modes.NONE, attn_group=group)
             native_slots = proposer.slot_mapping_group[draft_index]
             original_slots.append(native_slots.clone())
             assert _prepare_status(int(native_slots[discard_index]), int(previous.seq_lens[discard_index]),
@@ -261,18 +276,17 @@ def test_native_reordered_shrunk_and_regrown_batches_refresh_fixed_draft_slots(m
     native, states, modes = _native(monkeypatch)
     builder = make_builder(monkeypatch)
     publisher = _native_discard_publisher()
-    runner = SimpleNamespace(pcp_size=1, pcp_manager=None,
+    runner = SimpleNamespace(pcp_size=1, dcp_manager=None,
         discard_request_indices=_Buffer(torch.zeros(3, dtype=torch.int64)),
         discard_request_mask=_Buffer(torch.zeros(3, dtype=torch.bool)),
         attn_state=states.SpecDecoding, decode_token_per_req=4)
     proposer = SimpleNamespace(runner=runner, pcp_size=1, dcp_size=1, method="mtp",
-        arange=torch.arange(16, dtype=torch.int32), token_arange_np=torch.arange(16, dtype=torch.int32),
+        arange=torch.arange(16, dtype=torch.int32), token_arange_np=np.arange(16, dtype=np.int32),
         backup_next_token_ids=_Buffer(torch.zeros(3, dtype=torch.int64)), uses_mrope=mrope,
         has_gdn=True, kernel_block_size=128, max_model_len=262144, use_compress=False,
         slot_mapping_group=[torch.full((16,), -1, dtype=torch.int32) for _ in range(3)],
         seq_lens_group=[torch.zeros(3, dtype=torch.int32) for _ in range(3)],
         query_start_loc_group=[torch.zeros(4, dtype=torch.int32) for _ in range(3)])
-    proposer.shallow_copy_metadata = MethodType(native.shallow_copy_metadata, proposer)
     groups = SimpleNamespace(get_metadata_builder=lambda: builder)
     addresses = {}
     # A discarded request becomes active later; rows reorder; tails shrink
@@ -286,7 +300,7 @@ def test_native_reordered_shrunk_and_regrown_batches_refresh_fixed_draft_slots(m
             num_tokens_no_spec=targets, vocab_size=1000)
         runner.requests = {name: SimpleNamespace(num_tokens=int(targets[i]), get_token_id=lambda pos: 700 + pos)
                            for i, name in enumerate(names)}
-        runner.optimistic_seq_lens_cpu = _ArrayView(lengths)
+        runner.optimistic_seq_lens_cpu = lengths
         starts = torch.arange(size + 1, dtype=torch.int32) * 4
         runner.actual_seq_lengths_q = starts[1:].tolist()
         publisher(runner, SimpleNamespace())
@@ -306,17 +320,17 @@ def test_native_reordered_shrunk_and_regrown_batches_refresh_fixed_draft_slots(m
             attn_state=states.SpecDecoding, decode_token_per_req=4,
             is_prefilling=torch.tensor([name in discarded for name in names]), max_seq_len=104)
         spec = SimpleNamespace(cu_num_draft_tokens=torch.arange(1, size + 1, dtype=torch.int32) * 3)
-        previous, _, anchors, _ = native.prepare_inputs_padded(proposer, common, spec, counts)
+        prepared, _, anchors, rejected = native.prepare_inputs_padded(proposer, common, spec, counts)
         positions = torch.full((16,), 103, dtype=torch.int64)
         for row in range(size):
             positions[row * 4:row * 4 + 4] = torch.arange(int(lengths[row]) - 4, int(lengths[row]))
         used = positions[anchors]
         if mrope:
             used = torch.stack((used, used, used))
-        with native_draft_scope(proposer):
+        with _later_drafts(native, proposer, prepared, rejected) as previous:
             for index in (1, 2):
                 previous, metadata = native.attn_update_stack_num_spec_norm(
-                    proposer, index, None, previous, size, size * 4, used, modes.NONE, attn_group=groups)
+                    proposer, index, previous, size, size * 4, used, modes.NONE, attn_group=groups)
                 native_slots = proposer.slot_mapping_group[index]
                 expected = native_slots.clone()
                 expected[:size].masked_fill_(runner.discard_request_mask.gpu[:size], -1)
@@ -337,31 +351,25 @@ def test_native_reordered_shrunk_and_regrown_batches_refresh_fixed_draft_slots(m
 @pytest.mark.parametrize("valid_count", [1, 2, 3, 4])
 @pytest.mark.parametrize("discard", [False, True])
 def test_native_max_length_wrap_preserves_accepted_live_slots(monkeypatch, async_spec, mrope, valid_count, discard):
-    """Native scheduler permits target length M-1; rejected drafts stay in lens.
-
-    The native slot overflow predicate uses accepted positions, while its lens
-    overflow predicate includes rejected rows. Run both real native methods
-    and keep native length/slot buffers untouched by the OSCAR correction.
-    """
+    """Only the accepted prefix determines v0.30 device length overflow."""
     native, states, modes = _native(monkeypatch)
     builder = make_builder(monkeypatch)
     limit = 262144
     table = (torch.arange(limit // 128, dtype=torch.int32) + 7).view(1, -1)
     batch = SimpleNamespace(num_reqs=1, req_ids=["last"], vocab_size=1000,
                             num_tokens_no_spec=torch.tensor([limit], dtype=torch.int32))
-    runner = SimpleNamespace(input_batch=batch, pcp_size=1, pcp_manager=None,
+    runner = SimpleNamespace(input_batch=batch, pcp_size=1, dcp_manager=None,
         discard_request_mask=_Buffer(torch.tensor([discard])),
         discard_request_indices=_Buffer(torch.tensor([0], dtype=torch.int64)),
         num_discarded_requests=int(discard), actual_seq_lengths_q=[4],
         attn_state=states.SpecDecoding, decode_token_per_req=4)
     proposer = SimpleNamespace(runner=runner, pcp_size=1, dcp_size=1, method="mtp",
-        arange=torch.arange(16, dtype=torch.int32), token_arange_np=torch.arange(16, dtype=torch.int32),
+        arange=torch.arange(16, dtype=torch.int32), token_arange_np=np.arange(16, dtype=np.int32),
         backup_next_token_ids=_Buffer(torch.zeros(1, dtype=torch.int64)), uses_mrope=mrope,
         has_gdn=True, kernel_block_size=128, max_model_len=limit, use_compress=False,
         slot_mapping_group=[torch.full((16,), -1, dtype=torch.int32) for _ in range(3)],
         seq_lens_group=[torch.zeros(1, dtype=torch.int32) for _ in range(3)],
         query_start_loc_group=[torch.zeros(2, dtype=torch.int32) for _ in range(3)])
-    proposer.shallow_copy_metadata = MethodType(native.shallow_copy_metadata, proposer)
     group = SimpleNamespace(get_metadata_builder=lambda: builder)
     requests = {"last": SimpleNamespace(get_token_id=lambda pos: 700)}
     addresses = {}
@@ -383,26 +391,24 @@ def test_native_max_length_wrap_preserves_accepted_live_slots(monkeypatch, async
         sampled = torch.tensor([[11 if i < valid_count else -1 for i in range(4)]])
         _, counts = native.prepare_next_token_ids_padded(proposer, sampled, requests, batch,
             runner.discard_request_indices.gpu, runner.num_discarded_requests)
-        previous, _, anchors, _ = native.prepare_inputs_padded(proposer, common,
+        prepared, _, anchors, rejected = native.prepare_inputs_padded(proposer, common,
             SimpleNamespace(cu_num_draft_tokens=torch.tensor([3], dtype=torch.int32)), counts)
         positions = torch.full((16,), target_length - 1, dtype=torch.int64)
         positions[:4] = torch.arange(target_length - 4, target_length)
         used = positions[anchors]
         if mrope:
             used = torch.stack((used, used, used))
-        with native_draft_scope(proposer):
+        with _later_drafts(native, proposer, prepared, rejected) as previous:
             for index in (1, 2):
                 previous, metadata = native.attn_update_stack_num_spec_norm(
-                    proposer, index, None, previous, 1, 4, used, modes.NONE, attn_group=group)
+                    proposer, index, previous, 1, 4, used, modes.NONE, attn_group=group)
                 native_length = int(previous.seq_lens[0])
                 native_slot = int(proposer.slot_mapping_group[index][0])
-                expected_wrapped = target_length + index > limit
-                assert native_length == (1 if expected_wrapped else target_length + index)
-                if not discard and native_slot >= 0 and expected_wrapped:
-                    assert _prepare_status(native_slot, native_length, table[0].tolist()) == 5
-                    assert int(metadata.seq_lens[0]) == limit
-                else:
-                    assert int(metadata.seq_lens[0]) == native_length
+                expected_length = target_length - (4 - int(counts[0])) + index
+                assert native_length == (1 if expected_length > limit else expected_length)
+                assert int(metadata.seq_lens[0]) == native_length
+                if not discard:
+                    assert (native_slot < 0) == (expected_length > limit)
                 if discard or native_slot < 0:
                     assert metadata.slot_mapping[0] == -1
                 else:

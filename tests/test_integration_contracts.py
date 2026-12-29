@@ -10,7 +10,6 @@ import inspect
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -103,7 +102,7 @@ class TargetContracts(unittest.TestCase):
             config_path.write_text(json.dumps(config))
             logs = root / "logs"
 
-            def plan(_config, log_dir):
+            def plan(_config, log_dir, config=None):
                 marker = "from pathlib import Path; Path(" + repr(str(log_dir / "must-not-start")) + ").write_text('started')"
                 return [
                     ("probe-failed", [sys.executable, "-c", "raise SystemExit(7)"]),

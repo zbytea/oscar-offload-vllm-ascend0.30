@@ -83,7 +83,7 @@ class _BoundedPolicyScheduler(AsyncScheduler):
             input_capacity=self.max_num_scheduled_tokens,max_sequences=self.max_num_running_reqs,
             speculative_tokens=self.num_spec_tokens)
 
-    def schedule(self):
+    def schedule(self, throttle_prefills: bool = False):
         original=self.scheduler_config
         if isinstance(original,AdmissionView):raise RuntimeError('reentrant bounded scheduling')
         # Native streaming sessions can re-enter WAITING with positive context
@@ -105,7 +105,7 @@ class _BoundedPolicyScheduler(AsyncScheduler):
             legacy_chunk=LEGACY_HISTORY_CHUNK)
         self.max_num_scheduled_tokens=active_budget
         try:
-            return super().schedule()
+            return super().schedule(throttle_prefills)
         finally:
             self.scheduler_config=original
             self.max_num_scheduled_tokens=full_budget

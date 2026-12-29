@@ -191,19 +191,18 @@ class PreemptionNotificationMixin:
     """Cooperative native Scheduler mixin; no new transport fields.
 
     Place BEFORE the actual native Scheduler/AsyncScheduler class in the MRO.
-    Its pinned signatures are _preempt_request(request, timestamp) and
-    schedule(). Only successful native preemptions are queued. Native forced
+    Only successful native preemptions are queued. Native forced
     reset calls self._preempt_request, so it is covered without replacing
     reset_prefix_cache, GDN state management, or the scheduler's math.
     Native scheduling must remain serialized; this is not a concurrent queue.
     """
 
-    def _preempt_request(self, request, timestamp: float) -> None:
+    def _preempt_request(self, request, timestamp: float, drop_stale_output: bool = False) -> None:
         request_id = _request_id(request.request_id)
-        result = super()._preempt_request(request, timestamp)
+        result = super()._preempt_request(request, timestamp, drop_stale_output=drop_stale_output)
         note_preemption(self, request_id)
         return result
 
-    def schedule(self):
-        result = super().schedule()
+    def schedule(self, throttle_prefills: bool = False):
+        result = super().schedule(throttle_prefills)
         return publish_preemptions(self, result)

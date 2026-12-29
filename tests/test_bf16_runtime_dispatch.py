@@ -10,6 +10,7 @@ from oscar_ascend.integration.runtime_api import OscarReadinessError
 from oscar_ascend.ops.cv_dispatch import BF16_CV_OPS
 from oscar_ascend.ops.hybrid_layout import pack_rotation_nz
 from tools.serving_variants import variant_config
+from test_aligned_runtime import striped_reader_config
 
 
 @pytest.mark.parametrize("n,later,expected", [
@@ -39,9 +40,8 @@ def test_natural_bf16_rv_is_cached_during_workspace_reservation_without_changing
         monkeypatch,tmp_path,bf16):
     name="model.layers.0.self_attn.attn"
     (tmp_path/"config.json").write_text(json.dumps({"num_hidden_layers":1,"layer_types":["full_attention"],"head_dim":256}))
-    config=variant_config(json.loads(Path("configs/target.json").read_text()),"candidate")
-    config.update(model=str(tmp_path),experimental_bf16_attention=bf16,experimental_aligned_math=False,
-                  experimental_c16_tuned=False,experimental_official_math=False,rotation_method="hadamard")
+    config = striped_reader_config(bf16=bf16)
+    config.update(model=str(tmp_path), rotation_method="hadamard")
     provider=runtime.AscendRuntimeProvider(config)
     key=torch.eye(256);value=torch.eye(256)*2
     inverse=torch.arange(256*256,dtype=torch.float32).reshape(256,256)/4096 - 0.7
@@ -86,10 +86,7 @@ def test_natural_bf16_rv_is_cached_during_workspace_reservation_without_changing
 @pytest.mark.parametrize("missing", sorted(BF16_CV_OPS))
 def test_missing_bf16_capability_fails_before_npu_initialization(monkeypatch,missing):
     from oscar_ascend.ops import loader
-    config=variant_config(json.loads(Path("configs/target.json").read_text()),"candidate")
-    config["experimental_aligned_math"]=False
-    config["experimental_official_math"]=False
-    config["experimental_c16_tuned"]=False
+    config = striped_reader_config(bf16=True)
     provider=runtime.AscendRuntimeProvider(config)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES",",".join(map(str,config["devices"])))
     monkeypatch.setattr(loader,"require_production_ops",lambda:None)

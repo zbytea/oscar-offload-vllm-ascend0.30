@@ -15,6 +15,7 @@ from oscar_ascend.integration.current_attention import use_native_current
 from oscar_ascend.integration.dummy_context import native_dummy_run
 from oscar_ascend.integration.first_draft_current_only import supports_first_draft_current_only
 from oscar_ascend.integration.metadata import from_common
+from reference_paths import ASCEND, VLLM
 from test_runtime_native import definitions, load_our_module
 
 
@@ -51,11 +52,11 @@ def common():
 @pytest.mark.parametrize("mrope", [False, True])
 def test_native_first_pass_keeps_rejected_prefix_and_fresh_seven(monkeypatch, rejected, mrope):
     native = definitions(
-        "references/vllm-ascend/vllm_ascend/spec_decode/llm_base_proposer.py",
+        ASCEND + "spec_decode/llm_base_proposer.py",
         "native_first_mtp_inputs", set(), {"torch": torch}, monkeypatch,
         methods=[("AscendSpecDecodeBaseProposer", "set_inputs_first_pass")])
     positions_native = definitions(
-        "references/vllm/vllm/v1/spec_decode/llm_base_proposer.py",
+        VLLM + "v1/spec_decode/llm_base_proposer.py",
         "native_first_mtp_positions", set(), {"torch": torch}, monkeypatch,
         methods=[("SpecDecodeBaseProposer", "_set_positions")])
     cad = common()
@@ -67,12 +68,12 @@ def test_native_first_pass_keeps_rejected_prefix_and_fresh_seven(monkeypatch, re
     sample = torch.tensor([3 - rejected, 10])
     next_ids = torch.tensor([900, 901])
     proposer = SimpleNamespace(
-        needs_extra_input_slots=False, runner=SimpleNamespace(pcp_manager=None),
+        needs_extra_input_slots=False, runner=SimpleNamespace(dcp_manager=None),
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(uses_mrope=mrope)),
         input_ids=torch.full((11,), -99), hidden_states=torch.empty_like(hidden),
         positions=torch.empty(11, dtype=positions.dtype),
         mrope_positions=torch.empty(3, 11, dtype=positions.dtype),
-        uses_mrope=mrope, uses_xdrope_dim=0, draft_uses_xdrope_dim=0)
+        uses_mrope=mrope)
     proposer._set_positions = MethodType(positions_native._set_positions, proposer)
     count, actual_sample, returned, long_seq_args = native.set_inputs_first_pass(
         proposer, inputs, next_ids, positions, hidden, sample, cad,
@@ -121,7 +122,7 @@ class NoCPUReads(SimpleNamespace):
 
 def builder(monkeypatch, *, enabled=True, cfg=None):
     definitions(
-        "references/vllm-v0.30.0/vllm/v1/attention/backend.py", "vllm.v1.attention.backend",
+        VLLM + "v1/attention/backend.py", "vllm.v1.attention.backend",
         {"AttentionType", "MultipleOf", "AttentionBackend", "AttentionCGSupport", "AttentionMetadataBuilder"},
         {"ABC": ABC, "abstractmethod": abstractmethod, "Enum": Enum, "Generic": Generic,
          "ClassVar": ClassVar, "M": TypeVar("M"), "torch": torch}, monkeypatch)

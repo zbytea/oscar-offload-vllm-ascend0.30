@@ -79,7 +79,7 @@ def test_native_shared_pool_dual_capacity_and_gdn_lifetime(native_specs,monkeypa
     assert [g.kv_cache_spec.block_size for g in groups]==[5632,262144,262144,262144]
     pool=_native_coordinator(native,monkeypatch)
     assert pool.scheduler_block_size==2883584  # native LCM unchanged
-    assert len(pool.kv_cache_config.kv_cache_tensors)==17
+    assert [t.layers for t in pool.kv_cache_config.kv_cache_tensors] == [g.layer_names for g in groups]
     assert utils._pool_bytes_per_block(groups)==17*817152
     managers=pool.single_type_managers
     assert all(manager.block_pool is pool.block_pool for manager in managers)
@@ -87,7 +87,7 @@ def test_native_shared_pool_dual_capacity_and_gdn_lifetime(native_specs,monkeypa
     before=pool.block_pool.get_num_free_blocks()
     for tokens in (65100,65612,262140):
         for manager in managers:
-            need=manager.get_num_blocks_to_allocate('request',tokens+3,[],0,tokens)
+            need=manager.get_num_blocks_to_allocate('request',tokens+3,[],0,0,tokens)
             allocated=manager.allocate_new_blocks('request',tokens+3,tokens)
             assert len(allocated)==need
         ids=[[block.block_id for block in manager.req_to_blocks['request']] for manager in managers]

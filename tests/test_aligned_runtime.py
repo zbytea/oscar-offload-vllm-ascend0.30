@@ -15,6 +15,23 @@ from oscar_ascend.integration.runtime_api import OscarReadinessError
 from oscar_ascend.layout import SlotLayout,HybridPageLayout
 from oscar_ascend.lifecycle import SnapshotLayout
 from oscar_ascend.runtime import WorkspaceGeometry
+from tools.serving_variants import variant_config
+
+
+def striped_reader_config(*, bf16=False, aligned=False, request_windows=False):
+    """Build an explicit reader contract without enabling the official v4 bundle."""
+    target = json.loads((Path(__file__).resolve().parents[1] / "configs/target.json").read_text())
+    base = variant_config(target, "baseline")
+    base.update(
+        experimental_history_reuse=True, experimental_fast_unpack=True,
+        experimental_mixed_cv=True, experimental_striped_cache=True,
+        experimental_decode_bundle=True, experimental_quantization_bundle=True,
+        experimental_c4_member_pipeline=True, experimental_c16_l1_reuse=not request_windows,
+        experimental_mdl_decode=not request_windows, experimental_hybrid_l1_decode=not request_windows,
+        experimental_request_windows=request_windows, mixed_length_threshold=None,
+        experimental_bf16_attention=bf16, experimental_aligned_math=aligned,
+        experimental_c16_tuned=aligned, oscar_dequant_policy="native_phase")
+    return variant_config(base, None)
 
 
 @pytest.mark.parametrize('n,later,name',[
@@ -25,7 +42,7 @@ def test_shared_candidate_actual_forward_selects_versioned_reader_and_bf16_rotat
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order
     test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(
         n,1,1,n,16,later,True,True,True,_member_pipeline=True,_c16_l1=True,
-        _bf16_expected=name,_aligned=True)
+        _bf16_expected=name,_aligned=True,_bundle={"oscar_dequant_policy": "native_phase"})
 
 
 def test_144_byte_pages_and_exact_windows_fit_native_pool_without_gdn_changes():

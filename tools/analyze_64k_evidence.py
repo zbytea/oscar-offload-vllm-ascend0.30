@@ -4,7 +4,7 @@
 denominators; HTTP 200 is not completion. #152/#155: capacity and a short timing
 window cannot establish whole-model speed or an attention phase percentage.
 References (read-only): vllm/v1/metrics/loggers.py LoggingStatLogger and
-vllm/v1/spec_decode/metrics.py SpecDecodingLogging under references/vllm.
+vllm/v1/spec_decode/metrics.py SpecDecodingLogging under references/vllm-v0.30.0.
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ def conditional_warmup_pool_bounds(runs: dict) -> dict:
     """Attach a conditional source-layout inference, never an observed budget."""
     result = {
         "status": "conditional_inference_not_measured_pool_size",
-        "reference": "references/vllm/vllm/v1/core/block_pool.py:get_usage (num_gpu_blocks minus one null block)",
+        "reference": "references/vllm-v0.30.0/vllm/v1/core/block_pool.py:get_usage (num_gpu_blocks minus one null block)",
         "assumptions": [
             "Reference model geometry supplied by the memory analysis applies to this run: 17 FULL, 48 GDN, rank Hkv=1/D256; not established by the performance log.",
             "Each GDN request retains four states; the native mixed pool charges 12 GDN blocks per request.",

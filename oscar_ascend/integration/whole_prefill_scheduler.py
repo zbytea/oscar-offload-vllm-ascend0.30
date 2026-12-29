@@ -61,7 +61,7 @@ class AdmissionView:
 class WholePromptAsyncScheduler(AsyncScheduler):
     """Experimental async scheduler; requires an explicit --scheduler-cls."""
 
-    def schedule(self):
+    def schedule(self, throttle_prefills: bool = False):
         original = self.scheduler_config
         if isinstance(original, AdmissionView):
             raise RuntimeError('reentrant whole-prefill scheduling is unsupported')
@@ -70,7 +70,7 @@ class WholePromptAsyncScheduler(AsyncScheduler):
                                speculative_tokens=self.num_spec_tokens)
         self.scheduler_config = policy
         try:
-            return super().schedule()
+            return super().schedule(throttle_prefills)
         finally:
             self.scheduler_config = original
 

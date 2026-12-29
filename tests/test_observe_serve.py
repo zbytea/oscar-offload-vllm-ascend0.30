@@ -112,47 +112,32 @@ def test_candidate_gate_requires_signed_artifact_graph_and_precision(monkeypatch
 
 
 @pytest.mark.parametrize("diagnose_mixed", [False, True])
-@pytest.mark.parametrize("bf16", [False, True])
-def test_probe_only_finishes_after_operator_gate_without_model(monkeypatch, tmp_path, diagnose_mixed, bf16):
+@pytest.mark.parametrize("prefix", [False, True])
+def test_probe_only_finishes_after_operator_gate_without_model(monkeypatch, tmp_path, diagnose_mixed, prefix):
     config = observe_serve.ROOT / "configs/target.json"
-    original_variant=observe_serve.variant_config
-    monkeypatch.setattr(observe_serve,"variant_config",lambda value,variant:
-        {**original_variant(value,variant),"experimental_bf16_attention":bf16,"experimental_aligned_math":False,"experimental_official_math":False})
     seen = []
-    monkeypatch.setattr(observe_serve, "_preflight", lambda *args: seen.append("preflight"))
-    monkeypatch.setattr(observe_serve, "_bf16_attention_gate", lambda *args: seen.append("bf16-gate"))
-    monkeypatch.setattr(observe_serve, "_candidate_gate", lambda *args: seen.append("candidate-gates"))
-    monkeypatch.setattr(observe_serve, "_fast_unpack_gate", lambda *args: seen.append("fast-unpack-gate"))
-    monkeypatch.setattr(observe_serve, "_mixed_optimization_gate", lambda *args: seen.append("mixed-optimization-gate"))
-    monkeypatch.setattr(observe_serve, "_striped_cache_gate", lambda *args: seen.append("striped-cache-gate"))
-    monkeypatch.setattr(observe_serve, "_mixed_prepare_reuse_gate", lambda *args: seen.append("mixed-prepare-reuse-gate"))
-    monkeypatch.setattr(observe_serve, "_c4_member_pipeline_gate", lambda *args: seen.append("c4-member-pipeline-gate"))
-    monkeypatch.setattr(observe_serve, "_c16_member_pipeline_gate", lambda *args: seen.append("c16-member-pipeline-gate"))
-    monkeypatch.setattr(observe_serve, "_c16_l1_reuse_gate", lambda *args: seen.append("c16-l1-reuse-gate"))
-    monkeypatch.setattr(observe_serve, "_hybrid_l1_decode_gate", lambda *args: seen.append("hybrid-l1-decode-gate"))
-    monkeypatch.setattr(observe_serve, "_decode_bundle_gate", lambda *args: seen.append("decode-bundle-gate"))
-    monkeypatch.setattr(observe_serve, "_mdl_decode_gate", lambda *args: seen.append("mdl-decode-gate"))
-    monkeypatch.setattr(observe_serve, "_current_only_gate", lambda *args: seen.append("current-only-gate"))
-    monkeypatch.setattr(observe_serve, "_first_mtp_current_gate", lambda *args: seen.append("first-mtp-current-gate"))
-    monkeypatch.setattr(observe_serve, "_mixed_decode_split_gate", lambda *args: seen.append("mixed-decode-split-gate"))
-    monkeypatch.setattr(observe_serve, "_q4_diagnostic", lambda *args: seen.append("q4-diagnostic"))
-    monkeypatch.setattr(observe_serve, "_mixed_diagnostic", lambda *args: seen.append("mixed-diagnostic"))
+    for gate in ("_preflight", "_official_attention_gate", "_mixed_prepare_reuse_gate",
+                 "_prefix_cache_gate", "_current_only_gate", "_first_mtp_current_gate",
+                 "_mixed_decode_split_gate", "_mixed_diagnostic"):
+        monkeypatch.setattr(observe_serve, gate, lambda *args, name=gate: seen.append(name))
     monkeypatch.setattr(observe_serve, "managed_server", lambda *args, **kwargs:
                         pytest.fail("probe-only must not launch a model or AISBench"))
     monkeypatch.setattr(observe_serve, "_terminal", lambda *args, **kwargs: None)
     logs = tmp_path / "probe"
-    assert observe_serve.run(config, logs, "candidate", probe_only=True, diagnose_mixed=diagnose_mixed) == 0
-    legacy = ["preflight", "candidate-gates", "fast-unpack-gate", "mixed-optimization-gate", "striped-cache-gate",
-                    "mixed-prepare-reuse-gate", "c4-member-pipeline-gate", "c16-l1-reuse-gate",
-                    "decode-bundle-gate", "mdl-decode-gate", "hybrid-l1-decode-gate", "current-only-gate",
-                    "first-mtp-current-gate", "mixed-decode-split-gate"]
-    correctness=["preflight","bf16-gate","striped-cache-gate","mixed-prepare-reuse-gate",
-                 "current-only-gate","first-mtp-current-gate","mixed-decode-split-gate"]
-    assert seen == (correctness if bf16 else legacy)
+    assert observe_serve.run(config, logs, "candidate", probe_only=True,
+                             enable_prefix_caching=prefix, diagnose_mixed=diagnose_mixed) == 0
+    expected = ["_preflight", "_official_attention_gate", "_mixed_prepare_reuse_gate"]
+    if prefix:
+        expected.append("_prefix_cache_gate")
+    expected.extend(["_current_only_gate", "_first_mtp_current_gate", "_mixed_decode_split_gate"])
+    assert seen == expected
     status = json.loads((logs / "status.json").read_text())
     assert status["service_started"] is False
-    assert status["performance_acceptance"] == ("not_run_user_requested" if bf16 else "operator_only_not_end_to_end")
-    assert json.loads((logs / "effective-target.json").read_text())["experimental_fast_unpack"] is True
+    assert status["performance_acceptance"] == "not_run_user_requested"
+    effective = json.loads((logs / "effective-target.json").read_text())
+    assert effective["experimental_official_math"] is True
+    assert effective["experimental_mixed_cv"] is True
+    assert effective["enable_prefix_caching"] is prefix
 
 
 def test_q4_diagnostic_records_gap_without_claiming_performance_pass(monkeypatch, tmp_path):

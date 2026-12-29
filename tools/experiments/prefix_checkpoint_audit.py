@@ -1,9 +1,8 @@
-"""Local prefix-checkpoint audit; archive #26/#37-49/#127/#128/#157.
+"""Audit v0.30 standalone prompt checkpoints on the host.
 
-Execute pinned native scheduler splitting, managers, block pool and hybrid
-lookup through the existing AST fixture harness. Archive #127/#128 requires
-separate native Mamba, physical FULL and metadata128 sizes; #26/#37-49/#157
-forbids treating metadata reuse as proof of correct device/window execution.
+Run the pinned vLLM scheduler splitter, Ascend override and cache coordinator
+through the CPU test harness. Mamba states retain their native block size.
+Standalone Ascend suppresses the final EAGLE block drop even with MTP.
 
 Research only: no production imports this module. No NPU, model, service,
 timing, decode acceptance, tensor checkpoint contents or real traffic is
@@ -28,23 +27,33 @@ from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 ARMS = ("native", "oscar_current", "oscar_joint_alignment_hypothesis", "oscar_fixed")
 SOURCE_PATHS = (
-    "references/vllm/vllm/v1/core/sched/scheduler.py",
-    "references/vllm/vllm/v1/core/single_type_kv_cache_manager.py",
-    "references/vllm/vllm/v1/core/block_pool.py",
-    "references/vllm/vllm/v1/core/kv_cache_utils.py",
-    "references/vllm/vllm/v1/kv_cache_interface.py",
-    "references/vllm/vllm/v1/kv_cache_spec_registry.py",
-    "references/vllm-ascend/vllm_ascend/patch/platform/patch_mamba_manager.py",
-    "references/vllm-ascend/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py",
-    "references/vllm-ascend/vllm_ascend/core/single_type_kv_cache_manager.py",
+    "references/vllm-v0.30.0/vllm/v1/core/sched/scheduler.py",
+    "references/vllm-v0.30.0/vllm/v1/core/sched/async_scheduler.py",
+    "references/vllm-v0.30.0/vllm/v1/core/sched/request_queue.py",
+    "references/vllm-v0.30.0/vllm/v1/core/single_type_kv_cache_manager.py",
+    "references/vllm-v0.30.0/vllm/v1/core/kv_cache_coordinator.py",
+    "references/vllm-ascend-v0.30.0/vllm_ascend/patch/platform/patch_mamba_block_aligned_split.py",
+    "references/vllm-v0.30.0/vllm/v1/core/block_pool.py",
+    "references/vllm-v0.30.0/vllm/v1/core/kv_cache_utils.py",
+    "references/vllm-v0.30.0/vllm/v1/kv_cache_interface.py",
+    "references/vllm-v0.30.0/vllm/v1/kv_cache_spec_registry.py",
+    "references/vllm-ascend-v0.30.0/vllm_ascend/patch/platform/patch_mamba_manager.py",
+    "references/vllm-ascend-v0.30.0/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py",
+    "references/vllm-ascend-v0.30.0/vllm_ascend/core/kv_cache_interface.py",
     "oscar_ascend/integration/specs.py",
     "oscar_ascend/integration/prefix_checkpoint.py",
     "oscar_ascend/plugin.py",
     "oscar_ascend/layout.py",
+    "tests/reference_paths.py",
     "tests/test_runtime_native.py",
     "tests/test_prefix_caching.py",
+    "tests/test_prefix_checkpoint_integration.py",
+    "tests/test_bounded_whole_prefill_native.py",
     "tests/test_prefix_checkpoint_audit.py",
     "tools/experiments/prefix_checkpoint_audit.py",
 )
@@ -72,12 +81,15 @@ def _imports():
         sys.path.insert(0, tests_path)
     try:
         import pytest
-        from test_runtime_native import definitions, native_groups, native_specs
+        from test_runtime_native import native_groups, native_specs
+        from test_bounded_whole_prefill_native import native_class
+        from test_prefix_checkpoint_integration import standalone_split, configure_scheduler
         from test_prefix_caching import _coordinator_with_hashing
     finally:
         if inserted:
             sys.path.remove(tests_path)
-    return pytest, definitions, native_groups, native_specs, _coordinator_with_hashing
+    return (pytest, native_groups, native_specs, _coordinator_with_hashing,
+            native_class, standalone_split, configure_scheduler)
 
 
 def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
@@ -94,7 +106,7 @@ def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
         raise ValueError("positive prompt and nonempty remaining-budget cycle required")
     if any(type(value) is not int or not 0 < value <= 16384 for value in remaining_budgets):
         raise ValueError("remaining budgets must be integers within the frozen 16384 budget")
-    pytest, definitions, native_groups, native_specs, coordinator = _imports()
+    pytest, native_groups, native_specs, coordinator, native_class, standalone_split, configure_scheduler = _imports()
     with pytest.MonkeyPatch.context() as mp:
         native = native_specs.__wrapped__(mp)
         interface, ours, registry = native
@@ -132,20 +144,16 @@ def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
             enable_caching=True, enable_kv_cache_events=False,
             dcp_world_size=1, pcp_world_size=1,
             hash_block_size=original.hash_block_size,
-            max_num_batched_tokens=16384,
+            max_in_flight_tokens=16384,
             scheduler_block_size=original.scheduler_block_size)
-        splitter = definitions(
-            SOURCE_PATHS[0], "prefix_audit_native_split", set(), {}, mp,
-            methods=[("Scheduler", "_mamba_block_aligned_split")]
-        )._mamba_block_aligned_split
+        base = native_class().__mro__[1]
+        splitter = standalone_split(base, mp)
         joint = cache.lcm_block_size
         split_block = joint if arm.endswith("hypothesis") else 768
-        scheduler = SimpleNamespace(
-            block_size=joint, cache_config=SimpleNamespace(
-                block_size=split_block, enable_prefix_caching=True, mamba_cache_mode="align"),
-            use_eagle=mtp, kv_cache_manager=SimpleNamespace(coordinator=cache),
-            kv_cache_config=cache.kv_cache_config, max_num_scheduled_tokens=16384,
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=16384))
+        scheduler = base()
+        scheduler.cache_config = SimpleNamespace(
+            block_size=split_block, enable_prefix_caching=True, mamba_cache_mode="align")
+        configure_scheduler(scheduler, cache)
         fixed_policy = None
         if arm == "oscar_fixed":
             from oscar_ascend.integration.prefix_checkpoint import (
@@ -155,7 +163,7 @@ def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
             scheduler._oscar_prefix_checkpoint_policy = fixed_policy
         request = SimpleNamespace(
             request_id="synthetic-seed", num_prompt_tokens=prompt_tokens,
-            num_tokens=prompt_tokens, num_computed_tokens=0,
+            num_tokens=prompt_tokens, num_computed_tokens=0, shared_prefix_boundary=0,
             block_hashes=[i.to_bytes(8, "big")
                           for i in range(prompt_tokens // cache.hash_block_size)])
         chunks = []
@@ -169,10 +177,9 @@ def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
             proposed = min(remaining, prompt_tokens - before)
             planned = (split_prefix_checkpoint(scheduler, request, proposed)
                        if fixed_policy is not None else None)
-            # Mirror the actual plugin wrapper: None retains the unchanged
-            # native splitter, especially for post-terminal partial tails.
-            scheduled = (splitter(scheduler, request, proposed)
-                         if planned is None else planned)
+            # The production hook submits its proposal to the Ascend and
+            # vLLM splitters, which still enforce any earlier native stop.
+            scheduled = splitter(scheduler, request, proposed if planned is None else planned)
             route = ("production_policy" if planned is not None else
                      "native_tail" if fixed_policy is not None else "pinned_native")
             end = before + scheduled
@@ -186,20 +193,17 @@ def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
                     break
                 continue
             consecutive_zero = 0
+            cache.new_step_starts()
+            cache.remove_skipped_blocks(request.request_id, before)
+            cache.allocate_new_blocks(request.request_id, end + speculative, end)
+            cache.cache_blocks(request, end)
             for manager in cache.single_type_managers:
-                manager.new_step_starts()
-                manager.remove_skipped_blocks(request.request_id, before)
-                manager.allocate_new_blocks(request.request_id, end + speculative, end)
-                is_mamba = isinstance(manager.kv_cache_spec, interface.MambaSpec)
-                if is_mamba:
-                    # A symbolic position tag, not a simulated GDN tensor:
-                    # native forward stores the running state at this slot.
+                if isinstance(manager.kv_cache_spec, interface.MambaSpec):
+                    # Track the state slot written at this chunk's endpoint.
                     index = (end - 1) // manager.block_size
                     block = manager.req_to_blocks[request.request_id][index]
                     assert not block.is_null
                     state_end_by_block[manager.kv_cache_group_id, block.block_id] = end
-                manager.cache_blocks(request, end)
-                if is_mamba:
                     for index, block in enumerate(manager.req_to_blocks[request.request_id]):
                         if block.is_null or block.block_hash is None:
                             continue
@@ -222,23 +226,19 @@ def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
             for index, block_hash in enumerate(request.block_hashes)
             if cache.block_pool.get_cached_block(block_hash, mamba_group_ids)
         ]
-        for manager in cache.single_type_managers:
-            manager.free(request.request_id)
+        cache.free(request.request_id)
+        cache.new_step_starts()
         # Independent lookup ceiling: execute the unchanged native FULL
         # finder directly, without the Mamba minimum. This includes prompt-1
         # and the actual FULL-group EAGLE drop, not the new policy formula.
         full = cache.single_type_managers[0]
-        full_hashes = request.block_hashes
-        if full.block_size != cache.hash_block_size:
-            full_hashes = grouped[3].BlockHashListWithBlockSize(
-                full_hashes, cache.hash_block_size, full.block_size)
-        full_hit = type(full).find_longest_cache_hit(
-            block_hashes=full_hashes, max_length=prompt_tokens - 1,
+        drop = full.use_eagle and not cache.skips_eagle_block_drop
+        _, full_lookup_ceiling = type(full).find_longest_cache_hit(
+            block_hashes=request.block_hashes, max_length=prompt_tokens - 1,
             kv_cache_group_ids=[full.kv_cache_group_id], block_pool=cache.block_pool,
-            kv_cache_spec=full.kv_cache_spec, drop_eagle_block=full.use_eagle,
+            kv_cache_spec=full.kv_cache_spec, drop_eagle_block=drop,
             alignment_tokens=joint, dcp_world_size=1, pcp_world_size=1)
-        full_lookup_ceiling = len(full_hit[0]) * full.block_size
-        _, hit = cache.find_longest_cache_hit(request.block_hashes, prompt_tokens - 1)
+        _, hit, _ = cache.find_longest_cache_hit(request.block_hashes, prompt_tokens - 1)
         return {
             "arm": arm, "hypothetical": arm.endswith("hypothesis"),
             "production_policy_executed": arm == "oscar_fixed",
@@ -250,7 +250,8 @@ def run_case(*, prompt_tokens: int, mtp: bool, arm: str,
             "hash_block_tokens": cache.hash_block_size, "joint_lookup_alignment": joint,
             "metadata_bytes": None if arm == "native" else 4,
             "native_final_cache_position": max(prompt_tokens // split_block * split_block
-                                               - (split_block if mtp else 0), 0),
+                                               - (split_block if drop else 0), 0),
+            "eagle_block_drop": drop,
             "production_terminal_checkpoint": (fixed_policy.terminal_position(prompt_tokens)
                                                if fixed_policy is not None else None),
             "status": status, "chunks": chunks,
@@ -282,6 +283,7 @@ def audit() -> dict:
             "oscar_fixed": "Actual production prefix-checkpoint policy followed by unchanged native cache contracts.",
         },
         "limits": [
+            "Standalone prefix caching uses the v0.30 block-drop policy without an offload connector.",
             "Synthetic repeated prompts and explicit remaining budgets, not lost user data.",
             "Executes the native splitter and cache contracts, not complete Scheduler.schedule or actual concurrent admission.",
             "No NPU, GDN arithmetic, attention/window correctness, graph, quality or performance result.",
@@ -289,7 +291,7 @@ def audit() -> dict:
             "Symbolic state-position tags check native hash identity only; no GDN tensor arithmetic is executed.",
             "No eviction pressure; pool is deliberately large enough for each isolated prompt.",
             "The hypothetical arm changes only an isolated splitter view; the fixed arm calls the production policy. No launch argv is modified.",
-            "Naive joint alignment is incomplete: exact-block prompts can still miss because lookup excludes the final token, then MTP drops a FULL block.",
+            "Naive joint alignment is incomplete: exact-block prompts can still miss because lookup excludes the final token.",
             "Tiny repeated budgets can block the hypothetical larger alignment and are reported.",
         ],
         "rows": rows,

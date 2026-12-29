@@ -4,8 +4,6 @@ Mocked calls establish the production Python ABI path, never NPU math/graph
 acceptance. Real kernels and the frozen observe gate are validated separately.
 """
 from dataclasses import replace
-import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -82,17 +80,8 @@ def test_pipeline_requires_its_existing_striped_decode_base():
 @pytest.mark.parametrize("request_windows", [False, True])
 def test_missing_new_capability_fails_before_any_device_work(monkeypatch, request_windows):
     from oscar_ascend.ops import loader
-    config = json.loads((Path(__file__).resolve().parents[1] / "configs/target.json").read_text())
-    config["experimental_c4_member_pipeline"] = True
-    config = variant_config(config, "candidate")
-    config["experimental_request_windows"] = request_windows
-    config["experimental_bf16_attention"] = False  # Qualified legacy reader contract.
-    config["experimental_aligned_math"] = False
-    if request_windows:
-        config["experimental_mdl_decode"] = False  # Isolate the qualified request-window C4 reader.
-        config["experimental_hybrid_l1_decode"] = False
-        config["experimental_c16_member_pipeline"] = False
-        config["experimental_c16_l1_reuse"] = False
+    from test_aligned_runtime import striped_reader_config
+    config = striped_reader_config(request_windows=request_windows)
     provider = AscendRuntimeProvider(config)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, config["devices"])))
     monkeypatch.setattr(loader, "require_production_ops", lambda: None)

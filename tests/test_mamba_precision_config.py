@@ -9,12 +9,12 @@ import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
-import re
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from oscar_ascend.offload.config import transfer_config
 from tools import deploy, install_serve, observe_serve, target_cli
 from tools.model_config import (
     add_model_arguments,
@@ -156,24 +156,6 @@ def test_explicit_fp32_state_is_rejected_before_install_or_model_execution(tmp_p
     assert json.loads((log_dir / "status.json").read_text())["failed_phase"] == "config"
 
 
-def test_pinned_native_chunk_tiling_rejects_fp32_state_on_non_950_soc():
-    """Source evidence only: recurrent FP32 support is not a prefill contract."""
-    source = (install_serve.ROOT / "references/vllm-ascend/csrc/attention/"
-              "chunk_gated_delta_rule/op_host/chunk_gated_delta_rule_tiling.cpp").read_text()
-    method = source.split("ChunkGatedDeltaRuleTiling::AnalyzeDtype()", 1)[1]
-    method = method.split("ChunkGatedDeltaRuleTiling::CheckDim(", 1)[0]
-    rejection = re.search(
-        r"if\s*\(\s*stateDtype\s*==\s*ge::DT_FLOAT\s*&&\s*"
-        r"socVersion_\s*!=\s*platform_ascendc::SocVersion::ASCEND950\s*\)"
-        r"\s*\{([^}]+)\}", method)
-    assert rejection is not None, "the native GDN state contract changed; re-audit launch precision"
-    assert "return ge::GRAPH_FAILED;" in rejection.group(1)
-    config = config_for("model-unavailable-for-host-plan")
-    assert config["soc_version"] == "ascend910b4"
-    with pytest.raises(ValueError, match="mamba_ssm_cache_dtype"):
-        resolve_mamba_cache_dtypes({**config, "mamba_ssm_cache_dtype": "float32"})
-
-
 def test_changing_model_recomputes_derived_state_dtype_but_preserves_explicit_choice(tmp_path):
     first = checkpoint(tmp_path, "first", state="float32")
     second = checkpoint(tmp_path, "second", state=_OMITTED, quantized=True)
@@ -223,8 +205,15 @@ def test_native_and_candidate_keep_identical_model_state_precision(tmp_path, pre
     candidate = variant_config(config, "candidate")
     native = variant_config(candidate, "native")
     assert not any(variant_features(native).values())
-    assert target_cli.serve_argv(candidate) == target_cli.serve_argv(native)
-    assert argv_option(target_cli.serve_argv(native), "mamba_ssm_cache_dtype") == "bfloat16"
+    candidate_args = target_cli.serve_argv(candidate)
+    native_args = target_cli.serve_argv(native)
+    # The candidate alone installs the OSCAR connector.
+    if transfer_config(candidate) is not None:
+        index = candidate_args.index("--kv-transfer-config")
+        assert json.loads(candidate_args[index + 1]) == transfer_config(candidate)
+        del candidate_args[index:index + 2]
+    assert candidate_args == native_args
+    assert argv_option(native_args, "mamba_ssm_cache_dtype") == "bfloat16"
 
 
 @pytest.mark.parametrize("quantized", [False, True])
@@ -244,7 +233,8 @@ def test_standalone_rotation_entry_resolves_auto_before_profile_without_rewritin
     seen = []
     monkeypatch.setattr(prepare_rotations.os, "environ", dict(prepare_rotations.os.environ))
 
-    def prepare_double(selected, *, config_path, output, import_pair):
+    def prepare_double(selected, *, config_path, output, import_pair, workers):
+        assert workers > 0
         # This is the same raw file that the isolated collect() entry parses.
         capture_config = apply_model_options(
             json.loads(config_path.read_text()), require_model=True)

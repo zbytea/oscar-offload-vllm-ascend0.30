@@ -5,7 +5,7 @@ GDN state accounting. #129/#137/#140: Running and client wall are not bytes or
 device timing. #151/#153/#154: isolated output and host arithmetic are not
 device acceptance. #152/#155: capacity cannot establish throughput improvement.
 Design: docs/compact_pool_64k_design.md section 11.8, 128-slot exact sidecar.
-Reference: references/vllm/vllm/v1/core/block_pool.py:get_usage excludes null.
+Reference: references/vllm-v0.30.0/vllm/v1/core/block_pool.py:get_usage excludes null.
 """
 
 from __future__ import annotations

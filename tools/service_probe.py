@@ -53,7 +53,7 @@ REQUEST_HEARTBEAT_SECONDS = 15.0
 QUIET_STARTUP_HEARTBEAT_SECONDS = 60.0
 
 # Native worker_busy_loop logs this and continues after a failed startup RPC:
-# references/vllm/vllm/v1/executor/multiproc_executor.py:978-993.  Generic ERROR,
+# references/vllm-v0.30.0/vllm/v1/executor/multiproc_executor.py:1055.  Generic ERROR,
 # WARNING and Traceback lines alone are not proof of a fatal startup failure.
 _STARTUP_FATAL = re.compile(
     r"WorkerProc hit an exception\.|"

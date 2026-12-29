@@ -5,12 +5,12 @@ Fake device operations independently compute dense attention by physical slot;
 they test Python ordering/shape contracts, not AscendC or compiled NPU behavior.
 """
 from contextlib import nullcontext
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from oscar_ascend.integration.current_attention import use_native_current
-from oscar_ascend.integration.draft_discard import native_draft_scope
 from oscar_ascend.integration.official_math import project_inputs
 from oscar_ascend.integration.prepare_reuse import can_reuse_prepare, invalidate_prepare_reuse
 from oscar_ascend.integration.runtime_api import OscarReadinessError
@@ -18,7 +18,7 @@ from oscar_ascend.ops.cv_dispatch import CLUSTER_CV_OPS, select_cv_op
 from oscar_ascend.runtime import GraphWorkspace, WorkspaceGeometry
 from test_first_draft_current_only import builder as make_builder
 from test_first_draft_padded_native import Common
-from test_native_discard_pipeline import _native
+from test_native_discard_pipeline import _later_drafts, _native
 from test_runtime_native import definitions
 
 
@@ -114,14 +114,13 @@ def test_real_impl_native_later_batches_reuse_poisoned_flat_workspace(monkeypatc
         lens=torch.full((batch,),130,dtype=torch.int32)
         table=torch.arange(batch*3,dtype=torch.int32).reshape(batch,3)+10
         proposer=SimpleNamespace(runner=SimpleNamespace(input_batch=SimpleNamespace(num_reqs=batch),
-            discard_request_mask=SimpleNamespace(gpu=torch.zeros(batch,dtype=torch.bool)),pcp_manager=None),
+            discard_request_mask=SimpleNamespace(gpu=torch.zeros(batch,dtype=torch.bool)),dcp_manager=None),
             pcp_size=1,dcp_size=1,method="mtp",arange=torch.arange(n+1,dtype=torch.int32),
-            token_arange_np=torch.arange(n+1,dtype=torch.int32),uses_mrope=False,has_gdn=True,
+            token_arange_np=np.arange(n+1, dtype=np.int32),uses_mrope=False,has_gdn=True,
             kernel_block_size=128,max_model_len=262144,use_compress=False,
             slot_mapping_group=[torch.full((n,),-1,dtype=torch.int32) for _ in range(3)],
             seq_lens_group=[lens.clone() for _ in range(3)],
             query_start_loc_group=[torch.zeros(batch+1,dtype=torch.int32) for _ in range(3)])
-        proposer.shallow_copy_metadata=MethodType(native.shallow_copy_metadata,proposer)
         original=Common(query_start_loc=starts,query_start_loc_cpu=starts.clone(),seq_lens=lens,
             seq_lens_cpu=None,_seq_lens_cpu=lens.clone(),seq_lens_cpu_upper_bound=lens.clone(),
             num_reqs=batch,num_actual_tokens=batch*4,num_input_tokens=n,max_query_len=4,
@@ -135,11 +134,11 @@ def test_real_impl_native_later_batches_reuse_poisoned_flat_workspace(monkeypatc
         for row in range(batch):
             for pos in range(130):
                 memory[int(table[row,pos//128])*128+pos%128] = tuple(torch.randn(d,generator=generator) for _ in range(2))
-        with native_draft_scope(proposer,common=original,rejected_tokens=rejected):
-            previous=original
+        with _later_drafts(native, proposer, original, rejected) as previous:
             for index in (1,2):
-                previous,metadata=native.attn_update_stack_num_spec_norm(proposer,index,None,previous,
+                previous,metadata=native.attn_update_stack_num_spec_norm(proposer,index,previous,
                     batch,n,used,modes.NONE,attn_group=SimpleNamespace(get_metadata_builder=lambda:builder))
+                assert torch.equal(metadata.seq_lens, lens - rejected + index)
                 q=torch.randn(n,h,d,generator=generator,dtype=torch.bfloat16)
                 k=torch.randn(n,1,d,generator=generator,dtype=torch.bfloat16)
                 v=torch.randn(n,1,d,generator=generator,dtype=torch.bfloat16)

@@ -1,5 +1,4 @@
 """Archive #126/#145/#148/#164: v3 probe wiring and rejection on the host."""
-import copy
 import json
 from types import SimpleNamespace
 
@@ -8,6 +7,7 @@ import torch
 
 from tools import probe_aligned_attention as probe
 from tools import probe_current_only as shared
+from test_aligned_runtime import striped_reader_config
 
 
 @pytest.mark.parametrize('family', ('q4','q1','c4','c16'))
@@ -186,8 +186,7 @@ def test_lifecycle_state_allocates_new_rotations_and_codec_without_real_device(m
     monkeypatch.setattr(runtime,'GraphWorkspace',workspace)
     from tools.aligned_fixture import make_fixture
     from tools.probe_history_reuse import Shape
-    from tools.serving_variants import variant_config
-    config=variant_config(json.loads((probe.ROOT/'configs/target.json').read_text()),'candidate')
+    config = striped_reader_config(bf16=True, aligned=True)
     fixture=make_fixture(torch,Shape('aligned_lifecycle_state',(1,),(65,),256,1,1,False,recent_tokens=1))
     impl,state=shared._runtime(torch,fixture,fixture['cpu'],torch.device('cpu'),1,config,False)
     assert state.cache_format=='striped_fp32_v2'
@@ -199,8 +198,7 @@ def test_lifecycle_state_allocates_new_rotations_and_codec_without_real_device(m
 
 def test_aligned_prefix_layout_and_reader_use_new_metadata_width():
     from tools import probe_prefix_cache as prefix
-    from tools.serving_variants import variant_config
-    cfg=variant_config(json.loads((probe.ROOT/'configs/target.json').read_text()),'candidate')
+    cfg = striped_reader_config(bf16=True, aligned=True)
     cfg['enable_prefix_caching']=True
     layout=prefix.fixture_layout(aligned=True)
     assert layout.page.slot_layout.metadata_bytes==4 and layout.page.slot_layout.slot_bytes==144
@@ -234,7 +232,7 @@ def test_normal_bf16_start_removes_inherited_npu_event_control():
     assert target_env({'devices':[0,1,2,3]},base)['OSCAR_PASSIVE_TIMING_CONTROL']==base['OSCAR_PASSIVE_TIMING_CONTROL']
 
 
-def test_aligned_default_probe_only_uses_new_gate_and_no_legacy_writer_or_timing(tmp_path,monkeypatch):
+def test_candidate_probe_only_uses_official_gate_without_legacy_writer_or_timing(tmp_path,monkeypatch):
     import os
     from tools import observe_serve as observe
     seen=[]
@@ -250,7 +248,8 @@ def test_aligned_default_probe_only_uses_new_gate_and_no_legacy_writer_or_timing
     monkeypatch.setattr(observe,'managed_server',lambda *a,**k:pytest.fail('probe-only cannot serve'))
     log=tmp_path/'run'
     assert observe.run(probe.ROOT/'configs/target.json',log,'candidate',probe_only=True)==0
-    assert '_aligned_attention_gate' in seen
+    assert '_official_attention_gate' in seen
+    assert '_aligned_attention_gate' not in seen
     assert '_bf16_attention_gate' not in seen and '_striped_cache_gate' not in seen
     assert not (log/'passive-control.json').exists()
     report=json.loads((log/'status.json').read_text())

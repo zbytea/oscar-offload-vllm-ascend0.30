@@ -18,11 +18,13 @@ import time
 
 import pytest
 
+from reference_paths import ASCEND, VLLM
 from test_bounded_whole_prefill import load, target
 
 ROOT = Path(__file__).resolve().parents[1]
-NATIVE = ROOT / "references/vllm/vllm/v1/core/sched"
+NATIVE = ROOT / (VLLM + "v1/core/sched")
 STATUS = S(RUNNING="running", WAITING="waiting", PREEMPTED="preempted",
+           WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR="grammar",
            WAITING_FOR_REMOTE_KVS="remote", WAITING_FOR_STREAMING_REQ="streaming")
 
 
@@ -42,7 +44,10 @@ class Request:
         self.prefill_stats = None
         self.status = status or (STATUS.RUNNING if computed else STATUS.WAITING)
         self.num_preemptions = 0
-        self.async_tokens_to_discard = 0
+        self.num_in_flight_tokens = 0
+        self.num_stale_output_tokens = 0
+        self.drop_stale_output = False
+        self.shared_prefix_boundary = 0
         self.use_structured_output = False
         self.is_prefill_chunk = computed < prompt
         self.lora_request = None
@@ -84,7 +89,11 @@ class KV:
             self.fail_once.remove(request.request_id)
             return None
         return Blocks()
-    def get_computed_blocks(self, request): return Blocks(), 0
+    def get_computed_blocks(self, request): return Blocks(), 0, 0
+    def record_prefix_cache_stats(self, request, hits): pass
+    def take_new_block_ids(self): return []
+    def take_boundary_state_offloads(self): return {}
+    def take_kv_cache_block_copies(self): return [], []
     def get_blocks(self, key): return Blocks()
     def get_num_common_prefix_blocks(self, key): return [0]
     def free(self, request): self.freed.append(request.request_id)
@@ -97,24 +106,39 @@ class FixtureBase:
         self.skipped_waiting = Queue()
         self.requests = {req.request_id: req for req in (*running, *waiting)}
         self.scheduler_config = S(enable_chunked_prefill=True, long_prefill_token_threshold=0,
-                                  async_scheduling=True)
+                                  max_num_batched_tokens=66048, async_scheduling=True)
+        self.vllm_config = S(speculative_config=S(max_num_new_slots_for_drafting=0))
+        self.num_sampled_tokens_per_step = 1
+        self.dynamic_sd_lookup = None
+        self.num_waiting_for_streaming_input = 0
+        self.num_prefill_lookahead = 0
+        self.model_uses_mrope = False
+        self.requires_kv_delivery = False
+        self.defer_block_free = False
+        self.reset_preempted_req_ids = set()
         self.cache_config = S(enable_prefix_caching=False, mamba_cache_mode="none")
         self.parallel_config = S(pipeline_parallel_size=1)
         self.max_num_scheduled_tokens, self.max_num_running_reqs = 66048, 128
         self.max_model_len, self.num_spec_tokens = 262144, 3
         self.num_lookahead_tokens = 3
         self.current_step = 0
+        self.prefill_capacity_bound = False
         self._pause_state = "unpaused"
         self.max_num_encoder_input_tokens = 0
         self.need_mamba_block_aligned_split = False  # Native none, not align.
-        self.use_eagle = True
+        self.use_eagle_block_drop = True
+        self.hash_block_size = 768
+        self.mamba_has_prefill_checkpoint_blocks = False
+        self.mamba_fine_grained_prefix_cache = False
+        self.mamba_partial_cache_hit = False
         self.is_encoder_decoder = False
         self.use_v2_model_runner = False
         self.use_pp = False
         self.lora_config = None
         self.connector, self.ec_connector = connector, ec_connector
         self.kv_cache_manager = KV()
-        self.encoder_cache_manager = S(free=lambda req: None, get_freed_mm_hashes=lambda: [])
+        self.encoder_cache_manager = S(free=lambda req: None, get_freed_mm_hashes=lambda: [],
+                                       get_manager_metadata=lambda: None)
         self.kv_cache_config = S(kv_cache_groups=[object()])
         self.scheduler_reserve_full_isl = False
         self.policy = POLICY.FCFS
@@ -124,29 +148,34 @@ class FixtureBase:
         self.needs_kv_cache_zeroing = False
         self.finished_req_ids = set()
         self.enable_return_routed_experts = False
-    def _is_blocked_waiting_status(self, status): return False
 
 
 def native_class():
     source = ast.parse((NATIVE / "scheduler.py").read_text())
     original = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "Scheduler")
     methods = {"schedule", "_preempt_request", "_update_after_schedule", "_make_cached_request_data",
-               "_select_waiting_queue_for_scheduling", "reset_prefix_cache"}
+               "_select_waiting_queue_for_scheduling", "reset_prefix_cache",
+               "_get_local_prefix_cache_hit", "_reserve_prefill_lookahead", "_is_blocked_waiting_status",
+               "_ec_transfer_pending", "_get_new_block_ids_to_zero", "_request_blocks_can_be_freed",
+               "_free_request_blocks", "_mamba_block_aligned_split"}
     selected = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in methods]
     assert {n.name for n in selected} == methods
     scheduler = ast.ClassDef(name="Scheduler", bases=[ast.Name(id="FixtureBase", ctx=ast.Load())],
                              keywords=[], body=selected, decorator_list=[])
     async_source = ast.parse((NATIVE / "async_scheduler.py").read_text())
     async_cls = next(n for n in async_source.body if isinstance(n, ast.ClassDef) and n.name == "AsyncScheduler")
+    interface = ast.parse((ROOT / (VLLM + "v1/kv_cache_interface.py")).read_text())
+    helpers = [n for n in interface.body if isinstance(n, ast.FunctionDef) and n.name in
+               {"get_mamba_prefill_checkpoint_position", "is_mamba_prefill_checkpoint_valid"}]
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
-                             scheduler, async_cls], type_ignores=[])
+                             *helpers, scheduler, async_cls], type_ignores=[])
     ast.fix_missing_locations(module)
     ns = {"FixtureBase": FixtureBase, "time": time, "itertools": itertools,
           "PauseState": S(PAUSED_ALL="paused", UNPAUSED="unpaused"),
           "RequestStatus": STATUS, "SchedulingPolicy": POLICY,
           "create_request_queue": QUEUES["create_request_queue"],
           "record_function_or_nullcontext": lambda _label: nullcontext(),
-          "NewRequestData": S(from_request=lambda req, blocks, *_args: S(
+          "NewRequestData": S(from_request=lambda req, blocks, *_args, **_kwargs: S(
               req_id=req.request_id, num_computed_tokens=req.num_computed_tokens, block_ids=blocks)),
           "CachedRequestData": lambda **kwargs: S(**kwargs),
           "SchedulerOutput": lambda **kwargs: S(**kwargs, pending_structured_output_tokens=False,
@@ -169,6 +198,16 @@ def history_rows(scheduler, output):
     contexts = dict(zip(cached.req_ids, cached.num_computed_tokens))
     contexts.update((req.req_id, req.num_computed_tokens) for req in output.scheduled_new_reqs)
     return sum(count for key, count in output.num_scheduled_tokens.items() if contexts[key] > 0)
+
+
+def test_v030_prefill_throttle_defers_waiting_prompt_but_runs_decode(scheduler_factory):
+    decode = Request("decode", computed=65100, output=1)
+    decode.spec_token_ids = [-1] * 3
+    fresh = Request("fresh")
+    scheduler = scheduler_factory([decode], [fresh])
+    assert scheduler.schedule(True).num_scheduled_tokens == {"decode": 4}
+    assert scheduler.waiting.peek_request() is fresh
+    assert scheduler.schedule(False).num_scheduled_tokens["fresh"] == 65100
 
 
 def test_real_native_async_admits65100_with_31_q4_and_preserves_placeholders(scheduler_factory):
@@ -252,20 +291,20 @@ def test_native_allocation_preemption_then_zero_context_resume(scheduler_factory
     assert history_rows(scheduler, second) == 0 and req.num_preemptions == 1
 
 
-def test_real_force_reset_notifies_same_step_resumption_and_drops_stale_async_frame(scheduler_factory):
+def test_real_force_reset_marks_in_flight_tokens_stale_and_reports_resumption(scheduler_factory):
     req = Request("reset", computed=65100, output=1)
+    req.num_in_flight_tokens = 4
     req.num_output_placeholders = 4
     scheduler = scheduler_factory([req])
     scheduler.prev_step_scheduled_req_ids.add("reset")
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert req.num_output_placeholders == 0 and req.async_tokens_to_discard == 4
+    assert req.num_output_placeholders == 0 and req.num_stale_output_tokens == 4
+    assert req.drop_stale_output
     assert not scheduler.prev_step_scheduled_req_ids
     output = scheduler.schedule()
     assert output.preempted_req_ids == {"reset"}
     assert output.scheduled_cached_reqs.resumed_req_ids == {"reset"}
     assert output.scheduled_cached_reqs.num_computed_tokens == [0]
-    assert scheduler._update_request_with_output(req, [123]) == ([], False)
-    assert req.async_tokens_to_discard == 3
 
 
 @pytest.mark.parametrize("field", ["connector", "ec_connector"])
@@ -293,17 +332,19 @@ def _method(path, cls_name, name):
 
 
 def test_actual_ascend_dummy_gate_and_native_capture_warmup_stay_within_history():
-    path = ROOT / "references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py"
+    path = ROOT / (ASCEND + "worker/model_runner_v1.py")
     method = _method(path, "NPUModelRunner", "_should_build_dummy_attn_metadata")
-    modes = S(NONE="none", FULL="full")
+    modes = Enum("CUDAGraphMode", ["NONE", "FULL"])
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
                              method], type_ignores=[])
-    ns = {"CUDAGraphMode": modes}
+    ns = {"CUDAGraphMode": modes, "nullcontext": nullcontext,
+          "torch": S(accelerator=S(synchronize=lambda: None),
+                     profiler=S(record_function=lambda _name: nullcontext()))}
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), ns)
     gate = ns[method.name]
     assert not gate(None, is_profile=True, cudagraph_runtime_mode=modes.NONE)
     assert gate(None, force_attention=True, is_profile=True, cudagraph_runtime_mode=modes.NONE)
-    gpu = ROOT / "references/vllm/vllm/v1/worker/gpu_model_runner.py"
+    gpu = ROOT / (VLLM + "v1/worker/gpu_model_runner.py")
     method = _method(gpu, "GPUModelRunner", "_warmup_and_capture")
     module.body[-1] = method
     exec(compile(ast.fix_missing_locations(module), str(gpu), "exec"), ns)

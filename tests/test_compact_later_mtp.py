@@ -15,30 +15,25 @@ from oscar_ascend.integration import compact_later_mtp as compact
 from oscar_ascend.integration.metadata import OscarMetadata
 from oscar_ascend.integration.runtime_api import OscarReadinessError
 from oscar_ascend.runtime import WorkspaceGeometry
+from reference_paths import ASCEND, VLLM
 from test_runtime_native import definitions
 
 ROOT=Path(__file__).resolve().parents[1]
-FLAGS={name:False for name in ("enable_sp","enable_sp_by_pass","flashcomm2_enable","shared_expert_dp_enabled",
-    "lmhead_tp_enable","embedding_tp_enable","mlp_tp_enable","oproj_tp_enable","olora_tp_enable","matmul_allreduce_enable","o_shard_enable")}
+FLAGS = dict.fromkeys(compact._RELEASE_FALSE_FLAGS, False)
 
 
 def test_release_candidate_compacts_v030_predictor_through_native_decorator(monkeypatch):
     import sys
     from types import ModuleType
 
-    model, ctx, inputs, call, seen = _case(monkeypatch, release=True)
-    for attr in ("flash_comm_v1_enabled", "flashcomm_v2_enabled", "pad_size"):
-        delattr(ctx, attr)
+    model, ctx, inputs, call, seen = _case(monkeypatch)
     layer = model.model.layers[0]
-    layer.use_attn_reduce_scatter_for_moe = False
-    del layer.self_attn.attn.calculate_kv_scales
-    layer.self_attn.attn.kv_cache_dtype = "auto"
+    layer.self_attn.attn.kv_cache_dtype = "bfloat16"
     ascend_config = SimpleNamespace(
         enable_sp_by_pass=False, enable_shared_expert_dp=False,
         finegrained_tp_config=SimpleNamespace(lmhead_tensor_parallel_size=0,
             embedding_tensor_parallel_size=0, mlp_tensor_parallel_size=0, oproj_tensor_parallel_size=0))
     cfg = model.vllm_config
-    cfg.parallel_config.use_sequence_parallel_moe = False
     modules = {
         "vllm.distributed": {"get_tp_group": lambda: SimpleNamespace(world_size=4),
                              "get_dp_group": lambda: SimpleNamespace(world_size=1),
@@ -52,18 +47,14 @@ def test_release_candidate_compacts_v030_predictor_through_native_decorator(monk
         module = ModuleType(name)
         vars(module).update(members)
         monkeypatch.setitem(sys.modules, name, module)
-    ref = "references/vllm-ascend-v0.30.0/vllm_ascend/"
-    utils = definitions(ref + "utils.py", "vllm_ascend.utils",
+    utils = definitions(ASCEND + "utils.py", "vllm_ascend.utils",
         {"enable_sp", "lmhead_tp_enable", "embedding_tp_enable", "mlp_tp_enable",
          "oproj_tp_enable", "shared_expert_dp_enabled"},
         {"get_ascend_config": lambda: ascend_config, "enable_dense_sp": lambda config: False}, monkeypatch)
     package = ModuleType("vllm_ascend")
     package.utils = utils
     monkeypatch.setitem(sys.modules, "vllm_ascend", package)
-    native_outer = definitions("references/vllm-v0.30.0/vllm/model_executor/models/qwen3_5_mtp.py",
-                               "release_compact_outer", set(), {}, monkeypatch,
-                               methods=[("Qwen3_5MTP", "forward")])
-    type(model).forward = native_outer.forward
+    assert compact._native_facts() == (FLAGS, (1, 1, 4))
     provider = SimpleNamespace(config={"experimental_compact_all_later_mtp": True})
     ctx.skip_compiled = True
     expected = call(model, **inputs)[:2]
@@ -87,25 +78,24 @@ def _function(path, name, namespace):
     return namespace[name]
 
 
-def _case(monkeypatch, *, mrope=True, negative_live=False, release=False):
+def _case(monkeypatch, *, mrope=True, negative_live=False):
     # Native q4 + fresh1020 first pass: two later requests in N1024 buffers.
     n,b,h=1024,2,4
     cfg=SimpleNamespace(speculative_config=SimpleNamespace(method="mtp",enforce_eager=True,
         parallel_drafting=False,disable_padded_drafter_batch=False,draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="qwen3_5_mtp",architectures=["Qwen3_5MTP"]))),
         parallel_config=SimpleNamespace(data_parallel_size=1,pipeline_parallel_size=1,tensor_parallel_size=4,
-            prefill_context_parallel_size=1,decode_context_parallel_size=1),lora_config=None)
+            prefill_context_parallel_size=1,decode_context_parallel_size=1,use_sequence_parallel_moe=False),lora_config=None)
     later=OscarMetadata(torch.arange(b+1,dtype=torch.int32),torch.tensor([505,1021],dtype=torch.int32),
         torch.zeros(b,8,dtype=torch.int32),torch.tensor([504,-1 if negative_live else 1020]+[-1]*(n-b)),
         b,b,1,1021,num_input_tokens=n,is_draft=True,draft_index=1)
     context=SimpleNamespace(attn_metadata={"mtp":later},num_tokens=n,num_accept_tokens=b,skip_compiled=False,
         is_draft_model=True,cudagraph_runtime_mode=SimpleNamespace(name="NONE"),in_profile_run=False,
-        capturing=False,flash_comm_v1_enabled=False,flashcomm_v2_enabled=False,pad_size=0)
+        capturing=False)
     namespace={"torch":torch,"get_pp_group":lambda:SimpleNamespace(is_last_rank=True),
         "is_forward_context_available":lambda:True,"get_forward_context":lambda:context}
-    version = "-v0.30.0" if release else ""
-    public_call=_function(f"references/vllm{version}/vllm/compilation/decorators.py","__call__",namespace.copy())
-    native_forward=_function(f"references/vllm-ascend{version}/vllm_ascend/patch/worker/patch_qwen3_5.py",
+    public_call=_function(VLLM + "compilation/decorators.py","__call__",namespace.copy())
+    native_forward=_function(ASCEND + "patch/worker/patch_qwen3_5.py",
         "qwen3_5_mtp_forward",namespace.copy())
     seen=[]
     class Norm:
@@ -113,9 +103,10 @@ def _case(monkeypatch, *, mrope=True, negative_live=False, release=False):
             return x if residual is None else (x+residual,None)
     scheme=type("AscendW8A8LinearMethod",(),{})()
     linear=SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme))
-    attn=SimpleNamespace(impl=type("OscarAttentionImpl",(),{})(),calculate_kv_scales=False,query_quant=None)
+    attn=SimpleNamespace(impl=type("OscarAttentionImpl",(),{})(),kv_cache_dtype="auto",query_quant=None)
     class DenseLayer:
         layer_type="full_attention"
+        use_attn_reduce_scatter_for_moe=False
         self_attn=SimpleNamespace(qkv_proj=linear,o_proj=linear,attn=attn)
         mlp=SimpleNamespace(gate_up_proj=linear,down_proj=linear)
         def __call__(self,positions,hidden_states,residual):
@@ -133,8 +124,10 @@ def _case(monkeypatch, *, mrope=True, negative_live=False, release=False):
     predictor.pre_fc_norm_hidden=predictor.pre_fc_norm_embedding=predictor.norm=Norm()
     predictor.embed_input_ids=lambda ids:ids.float()[:,None].expand(-1,h)
     predictor.do_not_compile=False
-    def outer_forward(self,**kwargs):return self.model(**kwargs)
-    model=type("Qwen3_5MTP",(),{"__call__":public_call,"forward":outer_forward})()
+    native_outer = definitions(VLLM + "model_executor/models/qwen3_5_mtp.py",
+                               "release_compact_outer", set(), {}, monkeypatch,
+                               methods=[("Qwen3_5MTP", "forward")])
+    model=type("Qwen3_5MTP",(),{"__call__":public_call,"forward":native_outer.forward})()
     model.model=predictor;model.vllm_config=cfg;model.do_not_compile=False
     model.compute_logits=lambda hidden:torch.stack((torch.sin(hidden[:,0]),torch.cos(hidden[:,0])),dim=-1)
     logical_positions=torch.cat((torch.arange(500,504),torch.arange(1020)))
@@ -177,7 +170,7 @@ def test_tail_guard_and_exception_restore_preserve_failures(monkeypatch):
     assert vars(ctx)==original_context
 
 
-@pytest.mark.parametrize("failure",["sp","dp","lora","moe","quant","kvscale","compiled_contract"])
+@pytest.mark.parametrize("failure",["sp","dp","lora","moe","quant","kv_dtype","query_quant","compiled_contract"])
 def test_unsupported_actual_model_or_native_runtime_fails_closed(monkeypatch,failure):
     model,ctx,values,original,_=_case(monkeypatch)
     flags=dict(FLAGS)
@@ -186,7 +179,8 @@ def test_unsupported_actual_model_or_native_runtime_fails_closed(monkeypatch,fai
     elif failure=="lora":model.vllm_config.lora_config=object()
     elif failure=="moe":model.model.config.model_type="qwen3_5_moe_text"
     elif failure=="quant":model.model.fc.quant_method=object()
-    elif failure=="kvscale":model.model.layers[0].self_attn.attn.calculate_kv_scales=True
+    elif failure=="kv_dtype":model.model.layers[0].self_attn.attn.kv_cache_dtype="fp8"
+    elif failure=="query_quant":model.model.layers[0].self_attn.attn.query_quant=object()
     elif failure=="compiled_contract":del model.do_not_compile
     with pytest.raises(OscarReadinessError,match="compact later MTP"):
         compact._compact_call(original,model,(),values,None,ctx,flags,(1,1,4))
@@ -196,13 +190,13 @@ def test_unsupported_actual_model_or_native_runtime_fails_closed(monkeypatch,fai
 @pytest.mark.parametrize("mrope",[False,True])
 def test_native_merged_loop_consumes_only_b_rows_after_compact_return(monkeypatch,mrope):
     model,ctx,values,public_call,seen=_case(monkeypatch,mrope=mrope)
-    native=definitions("references/vllm-ascend/vllm_ascend/spec_decode/llm_base_proposer.py",
-        "compact_native_later_loop",set(),{"torch":torch,"get_forward_context":lambda:ctx,
+    native=definitions(ASCEND + "spec_decode/llm_base_proposer.py",
+        "compact_native_later_loop",{"_split_draft_outputs"},{"torch":torch,"get_forward_context":lambda:ctx,
         "_EXTRA_CTX":ctx,"lmhead_tp_enable":lambda:False,
         "get_ascend_config":lambda:SimpleNamespace(enable_reduce_sample=False)},monkeypatch,
         methods=[("AscendSpecDecodeBaseProposer",name) for name in (
-            "_run_merged_draft","maybe_pad_and_reduce","maybe_all_gather_and_unpad","model_returns_tuple")])
-    positions_native=definitions("references/vllm/vllm/v1/spec_decode/llm_base_proposer.py",
+            "_run_merged_draft", "_sample_draft_from_logits")])
+    positions_native=definitions(VLLM + "v1/spec_decode/llm_base_proposer.py",
         "compact_native_positions",set(),{"torch":torch},monkeypatch,
         methods=[("SpecDecodeBaseProposer","_get_positions"),("SpecDecodeBaseProposer","_set_positions")])
     first=replace(ctx.attn_metadata["mtp"],query_start_loc=torch.tensor([0,4,1024]),
@@ -225,16 +219,15 @@ def test_native_merged_loop_consumes_only_b_rows_after_compact_return(monkeypatc
         proposer=SimpleNamespace(model=Caller(),method="mtp",_share_mtp_indices=False,
             pass_hidden_states_to_model=True,parallel_drafting=False,num_speculative_tokens=3,
             device="cpu",pcp_size=1,dcp_size=1,use_cuda_graph=False,uses_mrope=mrope,
-            uses_xdrope_dim=0,draft_uses_xdrope_dim=0,is_multimodal_model=False,
-            enable_shared_expert_dp=False,supports_mm_inputs=False,runner=SimpleNamespace(pcp_manager=None),
+            use_compress=False,supports_mm_inputs=False,_enable_probabilistic_draft_probs=False,
+            runner=SimpleNamespace(input_batch=SimpleNamespace(sampling_metadata=None)),
             draft_model_config=model.vllm_config.speculative_config.draft_model_config,
             vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=50000,uses_mrope=mrope)),
             input_ids=values["input_ids"].clone(),hidden_states=values["hidden_states"].clone(),
             positions=values["positions"].clone() if not mrope else torch.empty(1024,dtype=torch.int64),
             mrope_positions=values["positions"].clone() if mrope else torch.empty(3,1024,dtype=torch.int64),
             arange=torch.arange(1024))
-        for name in ("maybe_pad_and_reduce","maybe_all_gather_and_unpad","model_returns_tuple"):
-            setattr(proposer,name,MethodType(getattr(native,name),proposer))
+        proposer._sample_draft_from_logits=MethodType(native._sample_draft_from_logits,proposer)
         proposer._get_positions=MethodType(positions_native._get_positions,proposer)
         proposer._set_positions=MethodType(positions_native._set_positions,proposer)
         return native._run_merged_draft(proposer,1024,2,torch.tensor([3,1023]),values["positions"],None,

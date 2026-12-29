@@ -253,7 +253,7 @@ def model(candidate: dict, native: dict, current_seconds: float = 840, target_se
         "sensitivity_not_prediction": sensitivity,
         "source_proven_work_change": "striped reader removes packed Gather/plane/index preparation; exact per-run call count and NPU elapsed fraction are not in service logs",
         "source_proven_late_mtp_padding_opportunity": {
-            "reference": "references/vllm-ascend/vllm_ascend/spec_decode/llm_base_proposer.py:1213,1253-1284,1558-1570",
+            "reference": "references/vllm-ascend-v0.30.0/vllm_ascend/spec_decode/llm_base_proposer.py:1666,1703-1743,1756-1765",
             "formula_dense_tokens_avoidable_per_engine_step": "2*(num_input_tokens - batch_size) when num_input_tokens > batch_size",
             "whole_run_sum": None,
             "reason": "Engine logs lack per-step num_input_tokens and actual batch_size; drafted/3 counts request rounds, not engine step count.",

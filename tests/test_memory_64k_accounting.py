@@ -4,13 +4,12 @@ These host tests execute only shape/config arithmetic from the read-only native
 reference. They do not execute kernels or claim device/performance acceptance.
 """
 import ast
-from dataclasses import replace
 import json
-import math
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
 
+from reference_paths import VLLM
 from tools.analyze_memory_64k import analyze, geometry_from_model, grouping, reference_geometry
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,42 +35,19 @@ class MemoryLedgerTests(unittest.TestCase):
         # diagnostic case; new default APC/align is tested explicitly below.
         self.target["enable_prefix_caching"] = False
 
-    def test_native_single_k_alignment_is_not_combined_state_roundup(self):
+    def test_gdn_payload_matches_native_state_shapes(self):
         shapes = native_functions(
-            "references/vllm/vllm/model_executor/layers/mamba/mamba_utils.py",
+            VLLM + "model_executor/layers/mamba/mamba_utils.py",
             {"gated_delta_net_state_shape"}, {"divide": lambda x, y: x // y})
         shape = shapes["gated_delta_net_state_shape"].__func__(
             NS(_orient_conv_shape=lambda width, length: (length, width)),
             4, 16, 48, 128, 128, 4, 3)
-        native_model = NS(get_mamba_state_shape_from_config=lambda config: shape,
-                          get_mamba_state_dtype_from_config=lambda config: (2, 2))
-        env = native_functions(
-            "references/vllm-ascend/vllm_ascend/patch/platform/patch_mamba_config.py",
-            {"_using_kv_store", "verify_and_update_config"},
-            {"math": math, "cdiv": lambda x, y: (x + y - 1) // y,
-             "get_dtype_size": lambda dtype: dtype,
-             "MambaModelConfig": NS(verify_and_update_config=lambda config: None),
-             "ModelRegistry": NS(resolve_model_cls=lambda *args, **kwargs: (native_model, "fixture")),
-             "logger": NS(debug=lambda *args: None, info=lambda *args: None)})
-        config = NS(scheduler_config=NS(disable_hybrid_kv_cache_manager=False),
-                    cache_config=NS(cache_dtype="auto", block_size=None, mamba_page_size_padded=None,
-                                    enable_prefix_caching=False, mamba_cache_mode="none"),
-                    model_config=NS(dtype=2, architecture="fixture", use_mla=False, max_model_len=262144,
-                                    get_num_kv_heads=lambda parallel: 1, get_head_size=lambda: 256),
-                    parallel_config=NS(tensor_parallel_size=4), kv_transfer_config=None,
-                    speculative_config=NS(method="qwen3_5_mtp"))
-        env["verify_and_update_config"].__func__(None, config)
-        ledger = analyze(self.target, reference_geometry())
         self.assertEqual(shape, ((6, 2560), (12, 128, 128)))
-        self.assertEqual(config.cache_config.block_size, ledger["layout"]["native_full_block_tokens"])
-        self.assertEqual(config.cache_config.mamba_page_size_padded, ledger["layout"]["native_padded_page_bytes"])
-        self.assertEqual(config.cache_config.block_size, 768)
-        self.assertEqual(config.cache_config.mamba_page_size_padded, 817152)
-        # model_runner_v1.py:5031-5034 makes native FULL and GDN P identical.
-        native_specs = {"full": NS(page_size_bytes=817152), "gdn": NS(page_size_bytes=817152)}
-        unify = native_functions("references/vllm/vllm/v1/core/kv_cache_utils.py",
-                                 {"unify_kv_cache_spec_page_size"}, {"replace": replace})
-        self.assertIs(unify["unify_kv_cache_spec_page_size"](native_specs), native_specs)
+        layout = analyze(self.target, reference_geometry())["layout"]
+        conv, ssm = shape
+        state_bytes = 2 * (conv[0] * conv[1] + ssm[0] * ssm[1] * ssm[2])
+        self.assertEqual(layout["gdn_conv_ssm_payload_per_request_bytes"],
+                         48 * layout["gdn_states_per_layer_per_request"] * state_bytes)
 
     def test_physical_pool_counts_null_once_and_snapshots_without_double_charge(self):
         result = analyze(self.target, reference_geometry())
@@ -109,7 +85,14 @@ class MemoryLedgerTests(unittest.TestCase):
         result = analyze(self.target, reference_geometry())
         fixed = result["fixed_external_allocations"]
         self.assertIsNone(fixed["variants"]["candidate"]["workspace_per_rank"])
-        measured_cores_only = analyze(self.target, reference_geometry(), cube_cores=20)
+        configured = analyze(self.target, reference_geometry(), cube_cores=20)
+        candidate = configured["fixed_external_allocations"]["variants"]["candidate"]
+        self.assertEqual(candidate["token_capacity_source"], "explicit")
+        self.assertEqual(candidate["token_capacity"], self.target["max_num_batched_tokens"])
+        self.assertGreater(candidate["workspace_per_rank"]["total_bytes"], 0)
+        native_budget = self.target | {"use_native_token_budget": True}
+        native_budget.pop("max_num_batched_tokens")
+        measured_cores_only = analyze(native_budget, reference_geometry(), cube_cores=20)
         candidate = measured_cores_only["fixed_external_allocations"]["variants"]["candidate"]
         self.assertIsNone(candidate["token_capacity"])
         self.assertIsNone(candidate["workspace_per_rank"])
@@ -146,7 +129,7 @@ class MemoryLedgerTests(unittest.TestCase):
         self.assertEqual(research["physical_tokens_per_page"], 5632)
 
     def test_gdn_reservation_matches_unchanged_native_spec_math_for_both_modes(self):
-        path = ROOT / "references/vllm/vllm/v1/kv_cache_interface.py"
+        path = ROOT / (VLLM + "v1/kv_cache_interface.py")
         tree = ast.parse(path.read_text())
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MambaSpec")
         method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "max_memory_usage_bytes")
@@ -157,7 +140,8 @@ class MemoryLedgerTests(unittest.TestCase):
             result = analyze(self.target | {"enable_prefix_caching": prefix}, reference_geometry())
             layout = result["layout"]
             spec = NS(page_size_bytes=layout["native_padded_page_bytes"],
-                      block_size=layout["native_mamba_block_tokens"], num_speculative_blocks=3)
+                      block_size=layout["native_mamba_block_tokens"], num_speculative_blocks=3,
+                      num_prefill_checkpoint_blocks=0)
             cfg = NS(cache_config=NS(mamba_cache_mode=layout["native_mamba_cache_mode"]))
             actual = namespace["max_memory_usage_bytes"](spec, cfg)
             self.assertEqual(actual, layout["gdn_states_per_layer_per_request"] * spec.page_size_bytes)

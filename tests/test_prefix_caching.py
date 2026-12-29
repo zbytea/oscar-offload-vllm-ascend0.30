@@ -1,11 +1,7 @@
-"""Archive #26/#37-49/#127/#128: native APC ownership and OSCAR exact pages.
-
-Execute pinned native coordinator/managers/pool unchanged, including MTP's
-lookahead drop, native hash aggregation, refcounts, eviction and reset. This
-is host evidence; the byte checks do not stand in for an NPU attention run.
-"""
+"""Run v0.30 APC publication, lookup, fork ownership and snapshot checks on CPU."""
 import json
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +10,7 @@ import torch
 from tools import install_serve, observe_serve
 from tools.serving_variants import variant_config, runtime_feature_summary
 from tools.target_cli import serve_argv
+from reference_paths import VLLM
 from oscar_ascend.lifecycle import SnapshotLayout
 from test_runtime_native import (definitions, native_specs, native_groups,
                                 _native_coordinator)
@@ -44,7 +41,7 @@ def test_raw_service_callers_keep_stable_prefix_off_without_variant_normalizatio
 
 
 @pytest.mark.parametrize("entry", [install_serve, observe_serve])
-def test_both_entrypoints_keep_explicit_stable_prefix_off(entry, tmp_path, capsys):
+def test_both_entrypoints_use_configured_prefix_default(entry, tmp_path, capsys):
     log_dir = tmp_path / "not_created"
     assert entry.main(["--variant", "candidate", "--plan", "--log-dir", str(log_dir)]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -77,15 +74,30 @@ def _coordinator_with_hashing(native_groups, monkeypatch):
     instance = _native_coordinator(native_groups, monkeypatch)
     utils = native_groups[3]
     helpers = definitions(
-        "references/vllm/vllm/v1/core/kv_cache_utils.py", "native_prefix_hash_contract",
-        {"make_block_hash_with_group_id", "get_block_hash", "get_group_id"},
-        {"BlockHash": bytes, "BlockHashWithGroupId": bytes}, monkeypatch)
+        VLLM + "v1/core/kv_cache_utils.py", "vllm.v1.core.kv_cache_utils",
+        {"make_block_hash_with_group_id", "get_block_hash", "get_group_id", "resolve_block_hashes"},
+        {"BlockHash": bytes, "BlockHashWithGroupId": bytes,
+         "BlockHashListWithBlockSize": utils.BlockHashListWithBlockSize}, monkeypatch)
     pool_globals = type(instance.block_pool).__init__.__globals__
     pool_globals.update(
         make_block_hash_with_group_id=helpers.make_block_hash_with_group_id,
-        BlockHashListWithBlockSize=utils.BlockHashListWithBlockSize,
+        resolve_block_hashes=helpers.resolve_block_hashes,
         logger=logging.getLogger("native-prefix-test"))
-    instance.find_longest_cache_hit.__func__.__globals__["BlockHashListWithBlockSize"] = utils.BlockHashListWithBlockSize
+    managers = sys.modules["vllm.v1.core.single_type_kv_cache_manager"]
+    managers.BlockHashListWithBlockSize = utils.BlockHashListWithBlockSize
+    managers.resolve_block_hashes = helpers.resolve_block_hashes
+    instance.find_longest_cache_hit.__func__.__globals__["cdiv"] = managers.cdiv
+    # Use the coordinator's two-phase adoption. It touches all groups before
+    # allocating any external blocks, including when the local hit is shared.
+    methods = ("allocate_new_computed_blocks", "allocate_new_blocks", "remove_skipped_blocks",
+               "new_step_starts", "get_blocks", "get_num_blocks_to_allocate",
+               "get_num_common_prefix_blocks", "pop_blocks_for_free", "reset_prefix_cache")
+    source = definitions(
+        VLLM + "v1/core/kv_cache_coordinator.py", "prefix_coordinator_methods",
+        set(), {"CrossAttentionManager": type("NoCrossAttention", (), {})}, monkeypatch,
+        methods=[("KVCacheCoordinator", name) for name in methods])
+    for name in methods:
+        setattr(type(instance), name, getattr(source, name))
     return instance
 
 
@@ -93,14 +105,14 @@ def _cache_seed(instance, *, request_id="seed"):
     full = instance.single_type_managers[0]
     total = 4 * full.block_size
     hashes = [i.to_bytes(4, "big") for i in range(total // instance.hash_block_size)]
-    req = SimpleNamespace(request_id=request_id, block_hashes=hashes, num_prompt_tokens=total)
-    # Native align checkpoints remain 768 tokens even though FULL pages are
-    # 2304. Do not change GDN or inflate the native per-step token budget.
-    for count in range(instance.hash_block_size, total + 1, instance.hash_block_size):
-        for manager in instance.single_type_managers:
-            manager.new_step_starts()
-            manager.allocate_new_blocks(request_id, count + 3, count)
-            manager.cache_blocks(req, count)
+    req = SimpleNamespace(request_id=request_id, block_hashes=hashes, num_prompt_tokens=total,
+                          num_tokens=total, num_computed_tokens=0, shared_prefix_boundary=0)
+    for count in range(full.block_size, total + 1, full.block_size):
+        instance.new_step_starts()
+        instance.allocate_new_blocks(request_id, count + 3, count)
+        instance.cache_blocks(req, count)
+        req.num_computed_tokens = count
+    instance.new_step_starts()
     return req, total
 
 
@@ -113,15 +125,16 @@ def test_native_hybrid_prefix_hit_forks_refcounts_and_reset(native_groups, monke
     seed_ids = [block.block_id for block in full.req_to_blocks[req.request_id]]
     for manager in instance.single_type_managers:
         manager.free(req.request_id)
-    computed, hit = instance.find_longest_cache_hit(req.block_hashes, total)
-    assert hit == total - 2304  # Actual FullAttentionManager MTP last-block drop.
+    computed, hit, uncached = instance.find_longest_cache_hit(req.block_hashes, total - 1)
+    assert uncached == 0
+    assert instance.skips_eagle_block_drop
+    assert hit == total - 2304  # The prompt must recompute its last token.
     assert [block.block_id for block in computed[0]] == seed_ids[:3]
     assert all(len(group) * manager.block_size == hit
                for group, manager in zip(computed, instance.single_type_managers))
     for fork in ("left", "right"):
-        for manager, blocks in zip(instance.single_type_managers, computed):
-            manager.allocate_new_computed_blocks(fork, blocks, hit, 0)
-            manager.allocate_new_blocks(fork, hit + 4, hit + 1)
+        instance.allocate_new_computed_blocks(fork, computed, hit, 0)
+        instance.allocate_new_blocks(fork, hit + 4, hit + 1)
     left, right = (full.req_to_blocks[name] for name in ("left", "right"))
     assert left[:3] == right[:3] and all(block.ref_cnt == 2 for block in left[:3])
     assert left[3].block_id != right[3].block_id
@@ -142,13 +155,14 @@ def test_partial_prefix_and_evicted_page_cannot_reappear(native_groups, monkeypa
     full = instance.single_type_managers[0]
     for manager in instance.single_type_managers:
         manager.free(req.request_id)
-    _, full_hit = instance.find_longest_cache_hit(req.block_hashes, total)
+    _, full_hit, _ = instance.find_longest_cache_hit(req.block_hashes, total)
+    assert full_hit == total
     changed = req.block_hashes[:6] + [b"different"] * (len(req.block_hashes) - 6)
-    _, partial_hit = instance.find_longest_cache_hit(changed, total)
-    assert partial_hit == full.block_size and 0 < partial_hit < full_hit
-    _, bounded_hit = instance.find_longest_cache_hit(req.block_hashes, total - 1)
-    assert bounded_hit == 2 * full.block_size  # prompt's final token is recomputed
-    computed, _ = instance.find_longest_cache_hit(req.block_hashes, total)
+    _, partial_hit, _ = instance.find_longest_cache_hit(changed, total)
+    assert partial_hit == 2 * full.block_size and 0 < partial_hit < full_hit
+    _, bounded_hit, _ = instance.find_longest_cache_hit(req.block_hashes, total - 1)
+    assert bounded_hit == 3 * full.block_size  # prompt's final token is recomputed
+    computed, _, _ = instance.find_longest_cache_hit(req.block_hashes, total)
     victim = computed[0][0]
     instance.block_pool.evict_blocks({victim.block_id})
     assert victim.block_hash is None
@@ -167,10 +181,11 @@ def test_shared_prefix_exact_snapshot_survives_both_forks(native_groups, monkeyp
     full = instance.single_type_managers[0]
     for manager in instance.single_type_managers:
         manager.free(req.request_id)
-    computed, hit = instance.find_longest_cache_hit(req.block_hashes, total)
+    computed, hit, uncached = instance.find_longest_cache_hit(req.block_hashes, total - 1)
+    assert uncached == 0
     for fork in ("left", "right"):
-        full.allocate_new_computed_blocks(fork, computed[0], hit, 0)
-        full.allocate_new_blocks(fork, hit + 4, hit + 1)
+        instance.allocate_new_computed_blocks(fork, computed, hit, 0)
+        instance.allocate_new_blocks(fork, hit + 4, hit + 1)
     physical = [block.block_id for block in computed[0]]
     tails = [full.req_to_blocks[name][-1].block_id for name in ("left", "right")]
     count = max(physical + tails) + 1
