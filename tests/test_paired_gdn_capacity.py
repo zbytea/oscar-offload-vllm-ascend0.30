@@ -4,6 +4,7 @@ from collections import Counter, deque
 from contextlib import contextmanager
 import random
 from statistics import mean
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -43,6 +44,50 @@ def request(index, length, *, salt=None):
     r.block_hashes = [(10000 * namespace + j).to_bytes(8, "big")
                       for j in range((length + 530) // 768)]
     return r
+
+
+@pytest.mark.parametrize("mixed,offload", [(False, False), (False, True), (True, True)])
+def test_paired_active_checkpoint_lifetime(monkeypatch, capsys, mixed, offload):
+    """Only standalone mixed may release active prompt leases under pressure."""
+    mp = monkeypatch
+    mp.setattr(plugin, "_read_target_config", lambda: {"mixed_length": mixed})
+    mp.setattr(lifecycle, "_setup", lambda mp, _, strategy: _setup(mp, 746, strategy, paired=True))
+    if offload:
+        configure = lifecycle.configure_scheduler
+        bound = []
+
+        def with_store(scheduler, cache):
+            configure(scheduler, cache)
+            scheduler.connector = NS(_oscar_offload=True, bind_scheduler=bound.append)
+            scheduler.vllm_config.kv_transfer_config = NS(is_kv_consumer=True)
+            # The host fixture has no streaming session updates.
+            mp.setattr(type(scheduler).__mro__[1], "_update_request_as_session",
+                       lambda *_: None, raising=False)
+
+        mp.setattr(lifecycle, "configure_scheduler", with_store)
+    fixture = lifecycle.lifecycle.__wrapped__(mp)
+    try:
+        h = next(fixture)
+        assert "retention=active_prompt_checkpoint_v1 gdn_groups=2x24 pool_blocks=746" in capsys.readouterr().out
+        assert len(h.leases.managers) == 2 and h.leases.policy.native_alignment is None
+        assert "get_num_blocks_to_allocate" not in vars(h.cache)
+        if offload:
+            assert bound == [h.scheduler]
+            native = h.leases.policy.for_request(NS(_oscar_native=True))
+            assert native.terminal_position(4096) == 2304
+            return
+        seed = h.add(lifecycle.LifecycleRequest("seed", max_tokens=33))
+        assert h.prefill(seed) == [16128, 32256, 32768]
+        held = h.leases.blocks_by_request["seed"]
+        assert len(held) == 2
+        while not seed.is_finished():
+            assert h.leases.blocks_by_request["seed"] == held
+            h.complete(h.scheduler.schedule(), 1)
+        assert all(b.ref_cnt == 0 for b in held)
+        assert h.kv.get_computed_blocks(lifecycle.LifecycleRequest("repeat"))[1] == 32256
+    finally:
+        fixture.close()
+        plugin.unregister()
 
 
 @pytest.mark.parametrize("paired", [False, True])

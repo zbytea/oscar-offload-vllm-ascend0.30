@@ -254,8 +254,6 @@ def allocate_release_cache(runner, config, provider=None):
     paired = getattr(full[0], "paired_gdn", False)
     if any(getattr(spec, "paired_gdn", False) != paired for spec in full):
         raise OscarReadinessError("inconsistent paired GDN layout across FULL layers")
-    if paired and transfer is not None:
-        raise OscarReadinessError("paired GDN layout requires a local cache")
 
     def allocate(size):
         if transfer is not None:

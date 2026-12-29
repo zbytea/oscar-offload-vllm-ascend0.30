@@ -117,9 +117,10 @@ def test_native_speculative_state_copy_metadata(native_groups, monkeypatch):
         for name in group.layer_names for state in views[name]]
 
 
-def test_state_isolation_full_aliases_and_invalid_tags(native_groups, monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_state_isolation_full_aliases_and_invalid_tags(native_groups, monkeypatch, mixed):
     runner, config, raw = _allocate(native_groups, monkeypatch)
-    provider = AscendRuntimeProvider(dict(mixed_length=True, sink_tokens=64, recent_tokens=256,
+    provider = AscendRuntimeProvider(dict(mixed_length=mixed, sink_tokens=64, recent_tokens=256,
                                           speculative_config={"num_speculative_tokens": 3}))
     rotation = NS(key_transposed=torch.eye(256), value_transposed=torch.eye(256),
                   inverse_value_transposed=torch.eye(256), hadamard=False)
@@ -137,26 +138,37 @@ def test_state_isolation_full_aliases_and_invalid_tags(native_groups, monkeypatc
         layer = provider.layers[f"full.{i}"]
         first = views[group.layer_names[i]]
         second = views[group.layer_names[16 + i % 8]]
-        assert layer.native_kv[0].data_ptr() == first[1].data_ptr() == layer.packed.data_ptr()
-        assert layer.native_kv[1].data_ptr() == second[1].data_ptr() == layer.window_key.data_ptr()
+        assert first[1].data_ptr() == layer.packed.data_ptr()
+        assert second[1].data_ptr() == layer.window_key.data_ptr()
+        if mixed:
+            assert layer.native_kv[0].data_ptr() == first[1].data_ptr()
+            assert layer.native_kv[1].data_ptr() == second[1].data_ptr()
+        else:
+            assert layer.native_kv is None
         assert torch.all(layer.window_tags == PAIRED_INVALID_TAG)
         for value, state in enumerate(first + second, 1):
             state[1].fill_(value)
         layer.packed[2].fill_(3)
         layer.window_tags[2].fill_(29)
-        layer.native_kv[1][18:24].fill_(5)
+        if mixed:
+            layer.native_kv[1][18:24].fill_(5)
+        else:
+            layer.window_key[3].fill_(5)
         for value, state in enumerate(first + second, 1):
             assert torch.all(state[1] == value) and torch.all(state[0] == 0)
         assert torch.all(layer.window_tags[2] == 29)
-        assert torch.all(second[1][3] == 5)
+        if mixed:
+            assert torch.all(second[1][3] == 5)
+        else:
+            assert torch.all(layer.window_key[3] == 5)
 
     init_release_zero_meta(runner, lambda _: None, provider.layers)
-    runner._oscar_native_zero = {3}
+    runner._oscar_native_zero = {3} if mixed else set()
     zero_release_cache_blocks(runner, [2, 2, 3], lambda *_: None)
     for state in first + second:
         assert torch.all(state[2:] == 0)
     assert torch.all(layer.window_tags[2] == PAIRED_INVALID_TAG)
-    assert torch.all(layer.window_tags[3] == 0)
+    assert torch.all(layer.window_tags[3] == (0 if mixed else PAIRED_INVALID_TAG))
     for value, state in enumerate(first + second, 1):
         assert torch.all(state[1] == value)
 

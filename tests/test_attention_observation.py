@@ -28,7 +28,7 @@ def test_release_worker_binds_target_layer_before_control(monkeypatch, ubatch_si
 
     parallel = Parallel()
     parallel.ubatch_size, parallel.enable_dbo = ubatch_size, enable_dbo
-    runner = SimpleNamespace(parallel_config=parallel, device="cpu")
+    runner = SimpleNamespace(parallel_config=parallel, device="cpu", vllm_config=SimpleNamespace())
     monkeypatch.setenv("OSCAR_ATTENTION_RUN_ID", "service")
     monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_tensor_model_parallel_rank=lambda: rank))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=lambda device: None), raising=False)
@@ -37,7 +37,8 @@ def test_release_worker_binds_target_layer_before_control(monkeypatch, ubatch_si
     class Full:
         pass
     monkeypatch.setitem(sys.modules, "oscar_ascend.integration.specs", SimpleNamespace(
-        transform_native_specs=lambda specs, **kwargs: specs, OscarFullAttentionSpec=Full))
+        transform_native_specs=lambda specs, **kwargs: specs, pair_gdn_specs=lambda specs, cfg: specs,
+        OscarFullAttentionSpec=Full))
     provider = AscendRuntimeProvider({})
     monkeypatch.setattr(provider, "_snapshot_layout", lambda spec: None)
     first = "language_model.model.layers.3.self_attn.attn"

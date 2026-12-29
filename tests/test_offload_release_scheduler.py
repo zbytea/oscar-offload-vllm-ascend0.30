@@ -122,12 +122,18 @@ def test_handshake_binds_each_tp_rank_to_native_key(connector_module):
     sender = object.__new__(connector_module.OscarAscendStoreConnector)
     sender.world_size = 2
     sender.dp_index = 0
-    shards = {(0, rank): connector_module.OscarOffloadHandshake("identity", (), rank, 2, 0)
+    sender._group_for_layer = {"gdn.47": 2}
+    shards = {(0, rank): connector_module.OscarOffloadHandshake("identity", (), rank, 2, 0, (("gdn.47", 2),))
               for rank in range(2)}
     sender.set_xfer_handshake_metadata_pp_aware(shards)
     assert sender.namespace == "identity"
     with pytest.raises(connector_module.OffloadLifecycleError, match="layout handshake"):
         sender.set_xfer_handshake_metadata_pp_aware({(0, 0): shards[0, 1], (0, 1): shards[0, 0]})
+    # Identical packed_v2 bytes do not guarantee compatible live block IDs.
+    for rank in range(2):
+        shards[0, rank].layer_groups = (("gdn.47", 3),)
+        with pytest.raises(connector_module.OffloadLifecycleError, match="layer-to-group mapping"):
+            sender.set_xfer_handshake_metadata_pp_aware(shards)
 
 
 @pytest.mark.parametrize("dp,tp", [(1, 4), (2, 4), (4, 2), (8, 1)])

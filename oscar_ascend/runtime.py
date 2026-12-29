@@ -784,9 +784,9 @@ class AscendRuntimeProvider:
             converted = transform_native_specs(native_specs, request_windows=True)
         else:
             converted = transform_native_specs(native_specs, metadata_bytes=4 if self.config.get("experimental_aligned_math",False) else 2)
-            if getattr(self, "mixed_length", False):
-                from .integration.specs import pair_gdn_specs
-                converted = pair_gdn_specs(converted, runner.vllm_config)
+            # Layout belongs to the physical pool, independently of routing.
+            from .integration.specs import pair_gdn_specs
+            converted = pair_gdn_specs(converted, runner.vllm_config)
         # Validate precise snapshot geometry before the scheduler budgets its
         # pool. A page advertised as compressed must also preserve its window.
         from .integration.specs import OscarFullAttentionSpec

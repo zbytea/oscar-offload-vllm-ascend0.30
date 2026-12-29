@@ -116,14 +116,20 @@ def register_oscar_spec() -> None:
 def pair_gdn_specs(specs, config):
     """Budget a second conv state before vLLM computes the shared block count.
 
-    Restrict placement to the validated standalone TP4 layout. In particular,
-    the offload connector's manifests and layer offsets stay unchanged.
-    The GDN tensor shapes, token alignment and FULL payload are unchanged.
+    The OSCAR store exports per-layer views, so its wire format is independent
+    of local group membership. Other connectors retain the native layout.
     """
     parallel = config.parallel_config
-    if (config.kv_transfer_config is not None or parallel.tensor_parallel_size != 4
-            or parallel.pipeline_parallel_size != 1 or not config.cache_config.enable_prefix_caching):
+    if (parallel.tensor_parallel_size != 4 or parallel.pipeline_parallel_size != 1
+            or not config.cache_config.enable_prefix_caching):
         return specs
+    if config.kv_transfer_config is not None:
+        from ..offload.config import validate_transfer_config
+        try:
+            validate_transfer_config(config.kv_transfer_config)
+        except ValueError:
+            # Allocation still validates the complete launch contract.
+            return specs
     full = [s for s in specs.values() if isinstance(s, OscarFullAttentionSpec)]
     states = [s for s in specs.values() if isinstance(s, MambaSpec)]
     if (len(specs) != 65 or len(full) != 17 or len(states) != 48

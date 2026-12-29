@@ -1,4 +1,4 @@
-"""Run the mixed TP4 regrouping against the pinned v0.30 planner and coordinator."""
+"""Run OSCAR TP4 regrouping against the pinned v0.30 planner and coordinator."""
 
 import copy
 import sys
@@ -6,18 +6,19 @@ from collections import Counter
 from dataclasses import replace
 from functools import partial
 from types import ModuleType, SimpleNamespace as NS
-from unittest.mock import Mock
 
 import pytest
 
 from oscar_ascend import plugin
 from oscar_ascend.integration.paired_gdn import regroup
 from oscar_ascend.integration.runtime_api import OscarReadinessError
+from oscar_ascend.offload.config import transfer_config
 from oscar_ascend.runtime import AscendRuntimeProvider
 from reference_paths import VLLM
 from test_runtime_native import (
     _native_coordinator, definitions, native_groups, native_specs,
 )
+from tools.serving_variants import variant_config
 
 
 def _target(native_groups):
@@ -57,22 +58,28 @@ def test_unchanged_native_workers(native_groups):
     assert regroup([]) == []
 
 
-def test_pairing_only_runs_for_mixed_requests(native_groups, monkeypatch):
-    ours = native_groups[1]
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("aligned", [False, True])
+def test_pairing_independent_of_routing_and_store(native_groups, monkeypatch, mixed, offload, aligned):
     config, specs = _target(native_groups)
-    pair = Mock(wraps=ours.pair_gdn_specs)
-    monkeypatch.setattr(ours, "pair_gdn_specs", pair)
-    provider = NS(_request_windows=False, mixed_length=False, _snapshot_layout=lambda spec: None,
-                  config={"experimental_aligned_math": True})
+    target = dict(mixed_length_threshold=16384 if mixed else None, sink_tokens=64, recent_tokens=256,
+                  speculative_config={"num_speculative_tokens": 3}, enable_prefix_caching=True,
+                  kv_offload={"enabled": offload})
+    if aligned:
+        target = variant_config(target, "candidate")
+    config.kv_transfer_config = NS(**transfer_config(target)) if offload else None
+    provider = AscendRuntimeProvider(target)
     runner = NS(vllm_config=config, parallel_config=config.parallel_config)
     monkeypatch.delenv("OSCAR_ATTENTION_RUN_ID", raising=False)
-    convert = AscendRuntimeProvider.transform_kv_cache_specs
-    unpaired = convert(provider, runner, specs)
-    pair.assert_not_called()
-    assert not unpaired["full.0"].paired_gdn
-    provider.mixed_length = True
-    assert convert(provider, runner, specs)["full.0"].paired_gdn
-    pair.assert_called_once_with(unpaired, config)
+    converted = provider.transform_kv_cache_specs(runner, specs)
+    assert provider.mixed_length is mixed
+    full = converted["full.0"]
+    assert full.paired_gdn and full.block_size == 2304
+    assert full.metadata_bytes == (4 if aligned else 2)
+    assert {s.page_size_bytes for s in converted.values()} == {847872}
+    assert converted["gdn.47"].shapes == specs["gdn.47"].shapes
+    assert specs["full.0"].page_size_bytes == 817152
 
 
 def test_pairing_leaves_other_configurations_unchanged(native_groups):
@@ -98,14 +105,14 @@ def test_pairing_leaves_other_configurations_unchanged(native_groups):
     assert ours.pair_gdn_specs(uneven, config) is uneven
 
 
-def test_engine_core_planner_alias_is_reversible(native_groups, monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_engine_core_planner_alias_is_reversible(native_groups, monkeypatch, mixed):
     plugin.unregister()
     module = ModuleType("vllm.v1.engine.core")
     callback = plugin._callbacks[module.__name__]
     monkeypatch.setattr(plugin, "_callbacks", {module.__name__: callback})
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    monkeypatch.setenv("OSCAR_ENABLED", "1")
-    target = {"mixed_length": False}
+    target = {"mixed_length": mixed}
     monkeypatch.setattr(plugin, "_read_target_config", lambda: target)
     config = _plan(paired_groups(native_groups))
     calls = []
@@ -116,10 +123,11 @@ def test_engine_core_planner_alias_is_reversible(native_groups, monkeypatch):
 
     module.get_kv_cache_configs = original
     try:
+        monkeypatch.delenv("OSCAR_ENABLED", raising=False)
         plugin.register()
         assert module.get_kv_cache_configs is original
         plugin.unregister()
-        target["mixed_length"] = True
+        monkeypatch.setenv("OSCAR_ENABLED", "1")
         plugin.register()
         plugin.register()
         assert module.get_kv_cache_configs is not original

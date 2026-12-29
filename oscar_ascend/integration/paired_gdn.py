@@ -1,4 +1,4 @@
-"""Share two recurrent state slots per mixed TP4 page after v0.30 planning.
+"""Share two recurrent state slots per OSCAR TP4 page after v0.30 planning.
 
 The native planner must finish sizing and shrinking the common pool first.
 The descriptors continue to map layer names to the original 17 owners. Only

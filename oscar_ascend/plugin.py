@@ -443,7 +443,8 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                     # Match standalone OSCAR lookup/terminal boundaries so prompts
                     # <= 2*block_size (<= 4608 on TP4) are not zeroed out.
                     coordinator.skips_eagle_block_drop = True
-            if _read_target_config().get("mixed_length"):
+            mixed = _read_target_config().get("mixed_length", False)
+            if mixed:
                 from .integration.mixed_length import install_scheduler
                 install_scheduler(scheduler)
             from .integration.prefix_checkpoint import policy_for_scheduler
@@ -457,17 +458,25 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                 _prefix_checkpoint_leases.add(coordinator._oscar_prefix_checkpoint_leases)
                 packed = any(getattr(m.kv_cache_spec, "paired_gdn", False)
                              for m in coordinator.single_type_managers)
+                retention = "active_prompt_checkpoint_v1"
+                geometry = ""
                 if packed:
                     leases = coordinator._oscar_prefix_checkpoint_leases
-                    if connector is not None or len(leases.managers) != 2:
-                        raise OscarHookConflictError("paired GDN requires two standalone state groups")
-                    leases.enable_pressure_reclaim()
+                    if len(leases.managers) != 2:
+                        raise OscarHookConflictError("paired GDN requires two state groups")
+                    if connector is not None and not getattr(connector, "_oscar_offload", False):
+                        raise OscarHookConflictError("paired GDN requires the OSCAR store for offload")
+                    # Keep active prompt leases through ordinary/deferred free
+                    # for all-OSCAR and for in-flight store reads and writes.
+                    if mixed and connector is None:
+                        leases.enable_pressure_reclaim()
+                        retention = "pressure_aware"
+                    geometry = f" gdn_groups=2x24 pool_blocks={coordinator.block_pool.num_gpu_blocks}"
                 print("[oscar] PREFIX_CHECKPOINT_FIX "
                       f"joint_tokens={policy.alignment_tokens} "
                       f"gdn_tokens={policy.state_block_tokens} "
-                      "terminal=native_full_lookup low_budget=native_state_blocks " +
-                      (f"retention=pressure_aware gdn_groups=2x24 pool_blocks={coordinator.block_pool.num_gpu_blocks}"
-                       if packed else "retention=active_prompt_checkpoint_v1"),
+                      "terminal=native_full_lookup low_budget=native_state_blocks "
+                      f"retention={retention}{geometry}",
                       flush=True)
             return result
         return wrapped
@@ -954,9 +963,6 @@ def _patch_compiler_cache(module):
 
 
 def _patch_cache_planning(module):
-    if not _read_target_config().get("mixed_length"):
-        return
-
     def plan(original):
         def wrapped(*args, **kwargs):
             # v0.30 computes the minimum rank budget and tensor placements

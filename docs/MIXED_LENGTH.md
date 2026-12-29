@@ -37,17 +37,26 @@
 
 外存前缀发布时要求所有 TP rank 的完整数据就绪。回迁时先核对完整清单和前缀身份，再检查实际要读的对象。例如 TP4 本地已命中 2304 tokens，外存检查点为 4608 tokens，只需补齐后 2304 tokens 对应的 3 个 BF16 页或 1 个 INT2 页、INT2 路径的末端精确窗口，以及两条路径都需要的 4608 位置 GDN 状态。本地页的外存副本被淘汰不影响此次命中。任何 rank 缺少必要对象时，查找会继续尝试更短的检查点。已选中后才发生的必要对象丢失仍按 `kv_load_failure_policy=fail` 处理。
 
-### TP4 混合模式的 GDN 页容量
+### TP4 的 GDN 页容量与卸载
 
-对 17 层 FULL、48 层 GDN、TP4、PP1、MTP3、APC align 且无卸载的目标布局，插件自动将 GDN 从 3 组各 16 层合并为 2 组各 24 层。启动时可在 `PREFIX_CHECKPOINT_FIX` 行确认 `gdn_groups=2x24` 和实际 `pool_blocks`。全 OSCAR、使用外部 connector 和其他未匹配的几何保持原布局。
+对 17 层 FULL、48 层 GDN、TP4、PP1、MTP3、APC align 的目标物理页布局，插件自动将设备上的 GDN 从 3 组各 16 层合并为 2 组各 24 层。全 OSCAR 和 mixed 均适用，支持本仓库的 `OscarAscendStoreConnector`。启动时可在 `PREFIX_CHECKPOINT_FIX` 行确认 `gdn_groups=2x24` 和实际 `pool_blocks`。关闭 OSCAR 时使用上游原生分配器。TP8、关闭 APC 等其他几何不触发重排。
+
+| 启用 OSCAR 的服务 | BF16 可恢复边界 | INT2 可恢复边界 | 活跃请求末端检查点保护 |
+| --- | --- | --- | --- |
+| mixed，无卸载 | 768 | 2304 | `pressure_aware`，分配受阻时可归还空闲引用 |
+| 全 OSCAR，无卸载 | 无 BF16 路由 | 2304 | `active_prompt_checkpoint_v1`，保持到请求释放 |
+| mixed，开启卸载 | 2304 | 2304 | `active_prompt_checkpoint_v1`，遵循原生延迟释放 |
+| 全 OSCAR，开启卸载 | 无 BF16 路由 | 2304 | `active_prompt_checkpoint_v1`，遵循原生延迟释放 |
+
+卸载时，`KV_OFFLOAD_READY` 显示 `groups=3`，其中包含一个 FULL 组。`KV_OFFLOAD_GEOMETRY` 的三个 `layer_count` 依次为 17、24、24。调度器和全部 TP worker 在启动时核对层名与本地组号，需一起重启。远端 `packed_v2` 按固定层名顺序存取，48 个 GDN 状态仍分成 3 个对象，每个对象 16 层，加载时分 32 段。相同模型、格式与缓存身份下无需因这次重排清空外存。每个端点的 GDN 传输量仍为每卡 19.40625 MiB。
 
 单个 GDN 状态需要 30 KiB 的卷积历史和 384 KiB 的 SSM。旧布局按每层 798 KiB 预留，GDN 只能使用其中的 414 KiB。新布局为每层预留 828 KiB，按物理 ID 分别寻址两段卷积历史和两段 SSM。每组 24 层分布在原来的 16 个存储位置，其中 8 个位置各放两层。两组使用独立物理 ID。FULL 仍使用 17 个位置，沿用原有内核和 token 对齐。页复制和清零按四段独立执行。
 
 以每卡 10.03 GiB、平均输入 9661.5、输出 512、并发 32 为例。池中有约 746–747 个物理 ID，其中一个是空块。短请求生成后期约需 `ceil(10174 / 768) = 14` 个 FULL 页，加上 `2 × (1 + 3) = 8` 个当前与投机状态页。32 条约需 704 页，另需覆盖换页时的临时占用。启动日志的 `NPU KV cache size` 依据 INT2 和最大上下文折算，不能直接除以短请求长度来推算并发。
 
-前缀命中率为零时，活跃请求仍可保留最后一个可复用的 GDN 检查点。新布局在分配受阻时按需归还独占的额外检查点引用，保留正在使用、共享或即将命中的状态。释放引用后原生缓存仍可命中，直到 LRU 淘汰对应物理页。显存紧张时可能降低后续前缀命中率。验收时同时比较压测中段的 Running、Waiting、Preemptions、KV 使用率和客户端 TTFT。单看 KV 使用率接近 100% 不能判定排队。
+前缀命中率为零时，活跃请求仍可保留最后一个可复用的 GDN 检查点。只有无卸载的 mixed 在分配受阻时按需归还独占的额外检查点引用，保留正在使用、共享或即将命中的状态。释放引用后原生缓存仍可命中，直到 LRU 淘汰对应物理页。显存紧张时可能降低后续前缀命中率。持续保护的路径应额外预算每条请求最多 2 个独立的检查点 ID，直到请求释放。验收时同时比较压测中段的 Running、Waiting、Preemptions、KV 使用率和客户端 TTFT。单看 KV 使用率接近 100% 不能判定排队。
 
-可用 `python -m pytest -q -s tests/test_paired_gdn_capacity.py` 复现相同显存预算下的 CPU 调度对照。测试使用合成输入长度和 MTP 接受数，等待步数不能直接换算为真机时间。
+可用 `python -m pytest -q -s tests/test_paired_gdn_capacity.py` 复现相同显存预算下的 CPU 调度对照。测试使用合成输入长度和 MTP 接受数，等待步数不能直接换算为真机时间。`tests/test_paired_gdn_offload.py` 通过 CPU 张量及内存存储模拟器验证新旧布局双向读写、MTP 状态选择和恢复，未覆盖真实 NPU 与存储链路。
 
 ## 计算、图与 MTP
 

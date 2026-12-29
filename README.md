@@ -8,6 +8,8 @@
 
 在 [服务日志](docs/MIXED_LENGTH.md#服务日志) 中搜索 `MIXED_ROUTES` 查看原生 BF16 和 OSCAR INT2 的累计请求数，搜索 `MIXED_LATENCY` 查看分路延迟。本分支移除了逐请求 KV 采样，仍保留设备端状态校验。
 
+在 [TP4、MTP3、APC align 的目标配置](docs/MIXED_LENGTH.md#tp4-的-gdn-页容量与卸载) 下，全 OSCAR 和 mixed 均自动使用 2×24 层 GDN 本地分组，开关卸载都适用。卸载端继续按 3×16 层打包。启动时以 `PREFIX_CHECKPOINT_FIX` 的 `gdn_groups=2x24` 为准。
+
 ---
 
 ## 核心特性

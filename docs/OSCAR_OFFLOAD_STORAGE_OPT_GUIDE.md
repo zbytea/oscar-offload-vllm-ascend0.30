@@ -1,5 +1,7 @@
 # OSCAR Offload 存储与吞吐优化说明及日志验收指南
 
+在 `mixed-length-oscar-perf` 的 [TP4 目标配置](MIXED_LENGTH.md#tp4-的-gdn-页容量与卸载) 下，全 OSCAR 和 mixed 的设备页表都使用 2 组各 24 层 GDN。下文的 3 组各 16 层指远端对象分块。读取时按层名查找当前设备上的组号和物理页，远端对象无需保存物理 ID。升级时须同步重启本引擎的调度器与所有 TP worker。
+
 本文档面向人工排查与自动化测试 Agent，说明本次在 `oscar-release-vllm-0.30.0` 分支上落地的 OSCAR Offload 存储/Layout/发布策略改造、预期容量收益，以及如何通过服务端日志逐项验证改动是否生效。
 
 > **设计原则**：零新增环境变量或 CLI 开关，保持原有框架与启动方式完全不变；通过将对象 key 升级为 `oscar-kv-v2:`、索引 key 升级为 `oscar-kv-index-v4:`，与 MemCache 中可能残留的旧版 `v1`/`v3` 缓存自然隔离。

@@ -118,6 +118,9 @@ class OscarOffloadHandshake(KVConnectorHandshakeMetadata):
     rank: int
     world_size: int
     dp_index: int
+    # Local block tables must agree within an engine. This mapping is not
+    # part of packed_v2 keys, which address the same states by layer name.
+    layer_groups: tuple[tuple[str, int], ...]
 
 
 class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
@@ -296,7 +299,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def get_handshake_metadata(self):
         if self.namespace is None:
             raise OffloadLifecycleError("offload handshake preceded physical cache registration")
-        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size, self.dp_index)
+        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size,
+                                     self.dp_index, tuple(sorted(self._group_for_layer.items())))
 
     def set_xfer_handshake_metadata_pp_aware(self, metadata):
         values = tuple(metadata.values())
@@ -310,6 +314,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if any((v.namespace, v.geometry, v.world_size) !=
                (first.namespace, first.geometry, self.world_size) for v in values):
             raise OffloadLifecycleError("TP workers disagree on PT/math/physical cache identity")
+        expected = tuple(sorted(self._group_for_layer.items()))
+        if any(v.layer_groups != expected for v in values):
+            raise OffloadLifecycleError("scheduler and TP workers disagree on local layer-to-group mapping")
         self.namespace, self.geometry = first.namespace, first.geometry
 
     def register_kv_caches(self, kv_caches):
