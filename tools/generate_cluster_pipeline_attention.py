@@ -136,7 +136,11 @@ def candidate(size: int, *, resident=False) -> str:
                      'static_cast<int32_t>(optimizationMask),static_cast<int32_t>(lazyAccInit));')
     source = lazy_state(source)
     if resident:
-        source = resident_b(source)
+        from tools.explore_c4 import optimize
+        source = optimize(resident_b(source))
+    elif size == 16:
+        from tools.explore_c16 import optimize
+        source = optimize(source)
     return HEADER + source
 
 

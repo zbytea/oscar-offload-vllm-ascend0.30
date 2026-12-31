@@ -29,6 +29,9 @@ WRITER = 'store_aligned_int2_out'
 QUERY_COPY = 'copy_validate_bf16_query_out'
 PREPARE = 'prepare_official_attention_tasks_out'
 SOURCE_PATHS = (
+ 'csrc/include/oscar_c16_wave.h', 'csrc/include/oscar_cv_schedule.h',
+ 'tools/generate_cluster_pipeline_attention.py', 'tools/explore_precise.py',
+ 'tools/explore_c4.py', 'tools/explore_c16.py', 'tools/explore_decode.py',
  'csrc/include/oscar_aligned_store_runs_launch.h',
  'csrc/kernels/store_aligned_int2_runs.cpp', 'csrc/kernels/aligned_writer_quantizer.h',
  'oscar_ascend/attention_options.py', 'tools/probe_strided_projection.py',
@@ -57,7 +60,8 @@ SOURCE_PATHS = (
  'csrc/official_attention_bindings.cpp', 'csrc/aligned_store_bindings.cpp',
  'csrc/current_only_bindings.cpp', 'csrc/include/oscar_current_only_launch.h',
  'csrc/kernels/current_only.cpp', 'csrc/experiments/current_only/current_only.cpp',
- 'csrc/kernels/status_guard.cpp', 'oscar_ascend/integration/guard_diag.py',
+ 'csrc/kernels/status_guard.cpp', 'csrc/kernels/status_guard_final.cpp', 'csrc/status_bindings.cpp',
+ 'oscar_ascend/integration/guard_diag.py',
  'tools/official_reference.py', 'tools/official_runtime_oracle.py', 'tools/official_fixture.py',
  'tools/bf16_reference.py', 'oscar_ascend/ops/reference.py',
  'tools/probe_history_reuse.py', 'tools/probe_bf16_attention.py',
@@ -209,11 +213,12 @@ def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge
         ops.copy_validate_current_out(buffers['inverse_result'].view(n,h,d),
             buffers['output_lse'].view(n,h,1),buffers['bf16'].view(n,h,d),
             buffers['final_lse'].view(n,h),buffers['final_status'].view(n,h))
-        # Same priority as production: preserve source/merge error attribution
-        # before checking the newly materialized final inverse/copy status.
+        # Exercise the production asynchronous guard, including graph replay.
+        from oscar_ascend.integration.guard_diag import run_status_guard
         empty = buffers['merge_status'][:0]
-        ops.status_guard(buffers['status'],empty,buffers['merge_status'],empty)
-        ops.status_guard(buffers['final_status'],empty,empty,empty)
+        run_status_guard(ops, "probe.official", (("attention", buffers["status"]),
+                         ("rotate", empty), ("merge", buffers["merge_status"]), ("store", empty)),
+                         capture=True, final_status=buffers["final_status"])
 
 
 def expected_fault_status(torch, fixture, tasks, family):

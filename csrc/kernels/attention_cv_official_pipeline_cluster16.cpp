@@ -233,6 +233,7 @@
 #include "../include/oscar_official_pipeline_cluster_launch.h"
 #define OSCAR_SCHEDULE_FN __aicore__ inline
 #include "../include/oscar_cv_schedule.h"
+#include "../include/oscar_c16_wave.h"
 #undef OSCAR_SCHEDULE_FN
 #include "lib/matmul_intf.h"
 #include "lib/matmul/constant_tiling.h"
@@ -307,6 +308,8 @@ template<int32_t D> class AttentionCv {
       GM_ADDR lse,GM_ADDR status,GM_ADDR workspace,GM_ADDR clusterStatsPtr,
       const Geometry& geometry) {
     g=geometry;
+    // Contiguous slices may still have a nonzero storage offset.
+    currentAligned=((reinterpret_cast<uint64_t>(key)|reinterpret_cast<uint64_t>(value))&31U)==0;
     q.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(query));
     qr.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(queryRot));
     ck.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(key));
@@ -404,11 +407,17 @@ template<int32_t D> class AttentionCv {
     // have already been excluded in pass one by the same predicate.
     if(g.tokens>=16*queryTile) {
       const int64_t bucketWidth=16*queryTile;
-      const int64_t buckets=(g.tokens+bucketWidth-1)/bucketWidth;
       const int64_t segments=g.hk*g.splits;
-      for(int64_t workId=coreIndex;workId<buckets*segments;workId+=GetBlockNum()) {
-        const int64_t bucket=workId%buckets;
-        const int64_t segment=workId/buckets;
+      const int64_t buckets=segments==1 ? g.tokens/bucketWidth :
+          (g.tokens+bucketWidth-1)/bucketWidth;
+      const auto wave=oscar_ascend_schedule::PlanC16Wave(
+          buckets,GetBlockNum(),g.tokens,g.hq,segments);
+      const int64_t items=wave.Items(buckets);
+      for(int64_t workId=coreIndex;workId<items*segments;workId+=GetBlockNum()) {
+        const int64_t item=workId%items;
+        const int64_t bucket=wave.Bucket(item);
+        const int64_t segment=workId/items;
+        const int32_t first=wave.First(item),count=wave.Size(item);
         const int64_t kvHead=segment/g.splits;
         const int64_t splitIndex=segment%g.splits;
         const int64_t taskSegment=(kvHead*3)*g.splits+splitIndex;
@@ -422,12 +431,14 @@ template<int32_t D> class AttentionCv {
               (qbegin-requestBegin)%bucketWidth!=0)continue;
           TaskState members[16];
           if(!IsClusterMember(id,members))continue;
+          // All owners revalidate the same complete anchor. No request,
+          // hole or error boundary can be crossed by a partial wave.
           if ASCEND_IS_AIC {
-            ++counters[0];counters[1]+=16;++counters[7];
+            ++counters[0];counters[1]+=count;++counters[7];
             const int64_t tiles=(members[0].kvend-members[0].kvbegin+kKvRows-1)/kKvRows;
-            counters[3]+=tiles;counters[4]+=15*tiles;
-            CubeCluster(members);
-          } else {VectorCluster(members);}
+            counters[3]+=tiles;counters[4]+=(count-1)*tiles;
+            CubeCluster(members+first,count);
+          } else {VectorCluster(members+first,count);}
           // The native prepare ABI gives sixteen adjacent full groups in
           // one request. Their union covers [token, token+bucketWidth),
           // so no additional request-relative cluster anchor is inside it.
@@ -512,7 +523,16 @@ template<int32_t D> class AttentionCv {
     oscar_ascend_aligned::InitIndices<D,kHistoryHalfKv>(wordIndexBuf,laneIndexBuf,
         metadataIndexBuf,maskBuf);
   }
-  __aicore__ void LoadResidentB(int64_t b,bool rotation=false) {
+  // Both AIC and AIV use the same task metadata, never data-dependent
+  // validation results. The binding enforces contiguous, read-only BF16
+  // [tokens,heads,D] operands. No strided head or partial tail may bypass GM.
+  __aicore__ int64_t DirectCurrent(int64_t start) const {
+    if(kind!=2 || g.hk!=1 || !currentAligned || start<context ||
+        kvend-start<kKvRows || start-context>g.tokens-requestBegin-kKvRows)return -1;
+    return requestBegin+(start-context);
+  }
+  __aicore__ void LoadResidentB(int64_t b,bool rotation=false,
+      int64_t current=-1,bool value=false) {
     // AIC-only direct MatmulImpl: no KFC/SyncAll cross-core flag bank.
     // End resets SDK iteration state, but cannot own this external B1.
     Fence<HardEvent::MTE1_MTE2>();
@@ -521,7 +541,11 @@ template<int32_t D> class AttentionCv {
     copy.ndNum=1;copy.nValue=D;copy.dValue=D;
     copy.srcNdMatrixStride=0;copy.srcDValue=D;
     copy.dstNzC0Stride=D;copy.dstNzNStride=1;copy.dstNzMatrixStride=0;
-    if(rotation)DataCopy(local,rv,copy);else DataCopy(local,operands[2*b],copy);
+    if(current>=0) {
+      if(value)DataCopy(local,cv[current*D],copy);
+      else DataCopy(local,ck[current*D],copy);
+    } else if(rotation)DataCopy(local,rv,copy);
+    else DataCopy(local,operands[2*b],copy);
     Fence<HardEvent::MTE2_MTE1>();
   }
   __aicore__ void MatmulResidentB(int64_t a,int64_t c,int32_t m,int32_t n,int32_t k,
@@ -562,9 +586,11 @@ template<int32_t D> class AttentionCv {
     const int32_t rows=static_cast<int32_t>(qcount*(g.hq/g.hk));
     for(int64_t start=kvbegin;start<kvend;start+=kKvRows) {
       CrossCoreWaitFlag(kVectorReady);
-      Matmul(qOffset,kOffset,scoreOffset,rows,kKvRows,D);
+      const int64_t current=DirectCurrent(start);
+      LoadResidentB(kOffset,false,current);
+      MatmulResidentB(qOffset,scoreOffset,rows,kKvRows,D);
       CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
-      LoadResidentB(vOffset);
+      LoadResidentB(vOffset,false,current,true);
       CrossCoreWaitFlag(kVectorReady);
       MatmulResidentB(pOffset,pvOffset,rows,D,kKvRows,false);
       CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
@@ -574,14 +600,14 @@ template<int32_t D> class AttentionCv {
     // Keep final publication ownership; no partial inverse rotation.
     if(kind==0 && kvbegin<kvend) CrossCoreWaitFlag(kVectorReady);
   }
-  __aicore__ void CubeCluster(const TaskState* members) {
+  __aicore__ void CubeCluster(const TaskState* members,int32_t count) {
     const int64_t first=members[0].kvbegin,last=members[0].kvend;
     const int32_t rows=static_cast<int32_t>(members[0].qcount*(g.hq/g.hk));
     int32_t buffer=0;
     for(int64_t start=first;start<last;start+=kKvRows,buffer^=1) {
       CrossCoreWaitFlag(kClusterKvReady);
       SelectClusterSlots(buffer,0);LoadResidentB(kOffset);
-      for(int32_t member=0;member<16;++member) {
+      for(int32_t member=0;member<count;++member) {
         // P(i-4) acknowledges that AIV already consumed Score(i-4).
         // Only then may the same 4-bit Score/P flag pair be reused.
         if(member>=4)CrossCoreWaitFlag(kClusterP0+member%4);
@@ -589,11 +615,13 @@ template<int32_t D> class AttentionCv {
         MatmulResidentB(member*kQueryRows*D,scoreOffset,rows,kKvRows,D);
         CrossCoreSetFlag<2,PIPE_FIX>(kClusterScore0+member%4);
       }
-      for(int32_t slot=0;slot<4;++slot)CrossCoreWaitFlag(kClusterP0+slot);
-      // All sixteen P/alpha states are now published. K's last MTE1 read
-      // is protected by the explicit B1 ownership fence inside LoadResidentB.
+      // Start loading V while the last four softmax updates finish.
+      // LoadResidentB drains K's last L0 reader before overwriting B1.
       SelectClusterSlots(buffer,0);LoadResidentB(vOffset);
-      for(int32_t member=0;member<16;++member) {
+      for(int32_t member=0;member<count;++member) {
+        // Earlier P/alpha states were acknowledged in the QK loop.
+        // Drain each outstanding flag before this member's atomic PV.
+        if(member>=count-4)CrossCoreWaitFlag(kClusterP0+member%4);
         SelectClusterSlots(buffer,member);
         MatmulResidentB(ProbabilityOffset(member*kQueryRows*D),accStateOffset+member*kQueryRows*D,
             rows,D,kKvRows,false,static_cast<uint8_t>(1));
@@ -601,7 +629,7 @@ template<int32_t D> class AttentionCv {
       CrossCoreSetFlag<2,PIPE_FIX>(kClusterRoundDone);
     }
     // Acknowledge each completed publication before this flag can be reused.
-    for(int32_t member=0;member<16;++member) {
+    for(int32_t member=0;member<count;++member) {
       CrossCoreWaitFlag(kVectorReady);
       CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
     }
@@ -732,6 +760,7 @@ template<int32_t D> class AttentionCv {
     Fence<HardEvent::MTE2_V>();
   }
   __aicore__ void Unpack(bool value) {
+    if(liveKvRows==0)return;
     oscar_ascend_aligned::Unpack<D,kHistoryHalfKv>(value,liveKvRows,error,packedBuf,wordBuf,
         planeBuf,naturalBuf,maskBuf,wordIndexBuf,laneIndexBuf,
         metadataIndexBuf,metadataHalfBuf,dequantBuf,scratchBuf,g.dequantMode);
@@ -771,11 +800,14 @@ template<int32_t D> class AttentionCv {
       Fence<HardEvent::MTE2_S>();
       // Invalid tags never cause a K/V read. All invalid and unused output
       // rows retain the exact initial +0, including poisoned ring slots.
-      Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),rows*D);
+      int32_t valid=0;
+      while(valid<rows && tags.GetValue(valid)==inpage+valid)++valid;
+      const bool allValid=valid==rows;
+      if(!allValid)Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),rows*D);
       Fence<HardEvent::V_MTE2>();
       for(int32_t begin=0;begin<rows;) {
-        if(tags.GetValue(begin)!=inpage+begin) {++begin;continue;}
-        int32_t end=begin+1;
+        if(!allValid && tags.GetValue(begin)!=inpage+begin) {++begin;continue;}
+        int32_t end=allValid?rows:begin+1;
         while(end<rows && tags.GetValue(end)==inpage+end)++end;
         const int64_t off=block*g.windowStride+((windowRow+begin)*g.hk+kvhead)*D;
         DataCopyExtParams copy{static_cast<uint16_t>(end-begin),D*2,
@@ -791,7 +823,13 @@ template<int32_t D> class AttentionCv {
       // physical->tag->finite for each row, K side first then V side. A later
       // bad tag must overwrite an earlier finite error, and vice versa.
       auto check=scratchBuf.Get<float>(128);
-      for(int32_t row=0;row<rows;++row) {
+      if(allValid) {
+        // Cast has consumed batch. Use its dead storage only after PIPE_V,
+        // and finish all reads before the next DMA or BF16 publication.
+        auto finiteWork=naturalBuf.Get<float>(rows*D);
+        if(!oscar_official_finite::FiniteRows256(check,dst[j*D],finiteWork,rows))error=2;
+        PipeBarrier<PIPE_V>();
+      } else for(int32_t row=0;row<rows;++row) {
         if(tags.GetValue(row)!=inpage+row) {error=4;continue;}
         ReduceSum(check,dst[(j+row)*D],check[16],D);Fence<HardEvent::V_S>();
         if(!Finite(check.GetValue(0)))error=2;
@@ -803,23 +841,27 @@ template<int32_t D> class AttentionCv {
   }
   __aicore__ void LoadPrecise(int64_t start,bool value) {
     auto dst=dequantBuf.Get<float>();auto src=qBf16Buf.Get<bfloat16_t>();
-    Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
     if(kind==2) {
       const int32_t rows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,kvend-start-lane*kHalfKv)));
-      if(rows==0)return;
-      const int64_t token=requestBegin+start+lane*kHalfKv-context;
-      if(token<0 || token+rows>g.tokens) {error=1;return;}
+      const int64_t token=requestBegin+(start-context)+lane*kHalfKv;
+      if(rows==0 || token<0 || token>g.tokens-rows) {
+        if(rows!=0)error=1;
+        Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
+        return;
+      }
+      // DMA and Cast overwrite every valid row. Only a partial last
+      // subtile needs zero padding; never convert uninitialized BF16.
+      if(rows<kHalfKv)Duplicate(dst[rows*D],0.0F,(kHalfKv-rows)*D);
       // The natural unpack buffer is not used by the precise source. Reuse
       // it for contiguous BF16 rows; no extra UB or full-history buffer.
       auto batch=naturalBuf.Get<bfloat16_t>();
-      Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),kElements);
       Fence<HardEvent::V_MTE2>();
       DataCopyExtParams copy{static_cast<uint16_t>(rows),D*2,
           static_cast<uint32_t>((g.hk-1)*D*2),0,0};
       DataCopyPadExtParams<bfloat16_t> pad{false,0,0,0};
       const int64_t off=(token*g.hk+kvhead)*D;
       if(value)DataCopyPad(batch,cv[off],copy,pad);else DataCopyPad(batch,ck[off],copy,pad);
-      Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,kElements);
+      Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,rows*D);
       PipeBarrier<PIPE_V>();
       // CLUSTER_FINITE_CURRENT_V1: Cast has finished reading batch.
       // The natural BF16 staging buffer is now dead until PublishKv; its
@@ -836,6 +878,7 @@ template<int32_t D> class AttentionCv {
       PipeBarrier<PIPE_V>();
       return;
     }
+    Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
     if(kind==1) {LoadWindowRuns(start,value);return;}
     for(int32_t j=0;j<kHalfKv;++j) {
       const int64_t candidate=start+lane*kHalfKv+j;
@@ -868,7 +911,11 @@ template<int32_t D> class AttentionCv {
     const uint16_t blocks=static_cast<uint16_t>(kHalfKv*D/16);
     DataCopyParams copy{2,blocks,0,blocks};
     auto rounded=naturalBuf.Get<bfloat16_t>();
-    oscar_bf16::CastRne(rounded,src,kHistoryElements);
+    // A masked history lane has no valid metadata and owns two
+    // disjoint H16 output spans. Publish both even on workspace reuse.
+    if(liveKvRows==0)
+      Duplicate(rounded.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),kHistoryElements);
+    else oscar_bf16::CastRne(rounded,src,kHistoryElements);
     Fence<HardEvent::V_MTE3>();
     DataCopy(operands[2*(value?vOffset:kOffset)+slot*D],rounded,copy);
     Fence<HardEvent::MTE3_V>();
@@ -1059,7 +1106,7 @@ template<int32_t D> class AttentionCv {
     Fence<HardEvent::V_S>();
     LoadQueries();
     for(int64_t start=kvbegin;start<kvend;start+=kKvRows) {
-      // Four bounded 32-token subtiles fill one 128-token K/V work unit.
+      // Each KV256 tile is either staged or read directly from the current chunk.
       // Packed history is read once per subtile and reused for K and V;
       // all incomplete tail slots are published as zero before Cube QK.
       if(kind==0) {
@@ -1069,11 +1116,17 @@ template<int32_t D> class AttentionCv {
           Unpack(true);PublishHistoryKv(true,subtile);
         }
       } else {
+        const bool direct=DirectCurrent(start)>=0;
         for(int32_t subtile=0;subtile<kKvSubtiles;++subtile) {
           const int64_t subStart=start+subtile*(2*kHalfKv);
-          LoadPrecise(subStart,false);PublishKv(false,subtile);
-          LoadPrecise(subStart,true);PublishKv(true,subtile);
+          // Keep both lanes' original finite checks and K-before-V error
+          // order even when Cube can read the same BF16 operands in place.
+          LoadPrecise(subStart,false);
+          if(!direct)PublishKv(false,subtile);
+          LoadPrecise(subStart,true);
+          if(!direct)PublishKv(true,subtile);
         }
+        if(direct)Fence<HardEvent::V_MTE3>();
       }
       CrossCoreSetFlag<2,PIPE_MTE3>(kVectorReady);
       CrossCoreWaitFlag(kCubeReady);
@@ -1133,10 +1186,10 @@ template<int32_t D> class AttentionCv {
     }
     Fence<HardEvent::MTE2_V>();
   }
-  __aicore__ void VectorCluster(const TaskState* members) {
+  __aicore__ void VectorCluster(const TaskState* members,int32_t count) {
     auto acc=accBuf.Get<float>();auto stats=StatsState();
     int32_t memberErrors[16];
-    for(int32_t member=0;member<16;++member) {
+    for(int32_t member=0;member<count;++member) {
       statsMember=member;stats=StatsState();
       UseTask(members[member]);qOffset=member*kQueryRows*D;error=0;
       if(!g.lazyAccInit) {
@@ -1155,7 +1208,7 @@ template<int32_t D> class AttentionCv {
     int32_t kvError=error,buffer=0;
     CrossCoreSetFlag<2,PIPE_MTE3>(kClusterKvReady);
     for(int64_t start=first;start<last;start+=kKvRows,buffer^=1) {
-      for(int32_t member=0;member<16;++member) {
+      for(int32_t member=0;member<count;++member) {
         statsMember=member;stats=StatsState();
       UseTask(members[member]);qOffset=member*kQueryRows*D;
         error=memberErrors[member];
@@ -1179,7 +1232,7 @@ template<int32_t D> class AttentionCv {
         CrossCoreSetFlag<2,PIPE_MTE3>(kClusterP0+member%4);
       }
       if(start+kKvRows<last) {
-        // P15 and all alpha states are published. Natural/dequant/packed UB
+        // The final P and all alpha states are published. Natural/dequant/packed UB
         // are dead; next KV writes only the buffer not read by current PV15.
         // Future metadata errors remain separate from all current members.
         UseTask(members[0]);error=0;SelectClusterSlots(buffer^1,0);
@@ -1191,7 +1244,7 @@ template<int32_t D> class AttentionCv {
     // No final next-KV token; all two score/P tokens and RoundDone drained.
     // Only normalized FP32 publication completion reuses flag8.
     SelectClusterSlots(0,0);
-    for(int32_t member=0;member<16;++member) {
+    for(int32_t member=0;member<count;++member) {
       statsMember=member;stats=StatsState();
       UseTask(members[member]);qOffset=member*kQueryRows*D;
       error=memberErrors[member];RestoreState(member);
@@ -1293,6 +1346,7 @@ template<int32_t D> class AttentionCv {
   }
   TPipe pipe;CubeMatmul mm;TBuf<TPosition::B1> residentB;
   Geometry g;
+  bool currentAligned=false;
   int32_t statsMember=0;
   SoftMaxTiling tilingCache[4];
   bool tilingReady[4]={false,false,false,false};

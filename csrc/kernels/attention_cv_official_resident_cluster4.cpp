@@ -297,6 +297,8 @@ template<int32_t D> class AttentionCv {
       GM_ADDR lse,GM_ADDR status,GM_ADDR workspace,GM_ADDR clusterStatsPtr,
       const Geometry& geometry) {
     g=geometry;
+    // Contiguous slices may still have a nonzero storage offset.
+    currentAligned=((reinterpret_cast<uint64_t>(key)|reinterpret_cast<uint64_t>(value))&31U)==0;
     q.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(query));
     qr.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(queryRot));
     ck.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(key));
@@ -494,7 +496,16 @@ template<int32_t D> class AttentionCv {
     oscar_ascend_aligned::InitIndices<D,kHistoryHalfKv>(wordIndexBuf,laneIndexBuf,
         metadataIndexBuf,maskBuf);
   }
-  __aicore__ void LoadResidentB(int64_t b,int32_t slot=0,bool rotation=false) {
+  // Both AIC and AIV use the same task metadata, never data-dependent
+  // validation results. The binding enforces contiguous, read-only BF16
+  // [tokens,heads,D] operands. No strided head or partial tail may bypass GM.
+  __aicore__ int64_t DirectCurrent(int64_t start) const {
+    if(kind!=2 || g.hk!=1 || !currentAligned || start<context ||
+        kvend-start<kKvRows || start-context>g.tokens-requestBegin-kKvRows)return -1;
+    return requestBegin+(start-context);
+  }
+  __aicore__ void LoadResidentB(int64_t b,int32_t slot=0,bool rotation=false,
+      int64_t current=-1,bool value=false) {
     // Both persistent B matrices are owned only by this AIC. Before a new
     // round or independent task overwrites either slot, drain its L0 readers.
     Fence<HardEvent::MTE1_MTE2>();
@@ -503,7 +514,11 @@ template<int32_t D> class AttentionCv {
     copy.ndNum=1;copy.nValue=D;copy.dValue=D;
     copy.srcNdMatrixStride=0;copy.srcDValue=D;
     copy.dstNzC0Stride=D;copy.dstNzNStride=1;copy.dstNzMatrixStride=0;
-    if(rotation)DataCopy(local,rv,copy);else DataCopy(local,operands[2*b],copy);
+    if(current>=0) {
+      if(value)DataCopy(local,cv[current*D],copy);
+      else DataCopy(local,ck[current*D],copy);
+    } else if(rotation)DataCopy(local,rv,copy);
+    else DataCopy(local,operands[2*b],copy);
     Fence<HardEvent::MTE2_MTE1>();
   }
   __aicore__ void MatmulResidentB(int64_t a,int64_t c,int32_t m,int32_t n,int32_t k,
@@ -541,11 +556,16 @@ template<int32_t D> class AttentionCv {
   __aicore__ void CubeTask() {
     const int32_t rows=static_cast<int32_t>(qcount*(g.hq/g.hk));
     for(int64_t start=kvbegin;start<kvend;start+=kKvRows) {
+      const int64_t current=DirectCurrent(start);
       CrossCoreWaitFlag(kVectorReady);
-      Matmul(qOffset,kOffset,scoreOffset,rows,kKvRows,D);
+      LoadResidentB(kOffset,0,false,current);
+      MatmulResidentB(qOffset,scoreOffset,rows,kKvRows,D,0);
       CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
+      // The first ready token covers K and V. Fill the other B1 slot
+      // while AIV computes softmax. P still needs the second ready token.
+      LoadResidentB(vOffset,1,false,current,true);
       CrossCoreWaitFlag(kVectorReady);
-      Matmul(pOffset,vOffset,pvOffset,rows,D,kKvRows,false,false);
+      MatmulResidentB(pOffset,pvOffset,rows,D,kKvRows,1,false);
       CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
       // Vector consumes PV before the next tile may overwrite shared buffers.
       CrossCoreWaitFlag(kVectorReady);
@@ -715,6 +735,7 @@ template<int32_t D> class AttentionCv {
     Fence<HardEvent::MTE2_V>();
   }
   __aicore__ void Unpack(bool value) {
+    if(liveKvRows==0)return;
     oscar_ascend_aligned::Unpack<D,kHistoryHalfKv>(value,liveKvRows,error,packedBuf,wordBuf,
         planeBuf,naturalBuf,maskBuf,wordIndexBuf,laneIndexBuf,
         metadataIndexBuf,metadataHalfBuf,dequantBuf,scratchBuf,g.dequantMode);
@@ -754,11 +775,14 @@ template<int32_t D> class AttentionCv {
       Fence<HardEvent::MTE2_S>();
       // Invalid tags never cause a K/V read. All invalid and unused output
       // rows retain the exact initial +0, including poisoned ring slots.
-      Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),rows*D);
+      int32_t valid=0;
+      while(valid<rows && tags.GetValue(valid)==inpage+valid)++valid;
+      const bool allValid=valid==rows;
+      if(!allValid)Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),rows*D);
       Fence<HardEvent::V_MTE2>();
       for(int32_t begin=0;begin<rows;) {
-        if(tags.GetValue(begin)!=inpage+begin) {++begin;continue;}
-        int32_t end=begin+1;
+        if(!allValid && tags.GetValue(begin)!=inpage+begin) {++begin;continue;}
+        int32_t end=allValid?rows:begin+1;
         while(end<rows && tags.GetValue(end)==inpage+end)++end;
         const int64_t off=block*g.windowStride+((windowRow+begin)*g.hk+kvhead)*D;
         DataCopyExtParams copy{static_cast<uint16_t>(end-begin),D*2,
@@ -774,7 +798,13 @@ template<int32_t D> class AttentionCv {
       // physical->tag->finite for each row, K side first then V side. A later
       // bad tag must overwrite an earlier finite error, and vice versa.
       auto check=scratchBuf.Get<float>(128);
-      for(int32_t row=0;row<rows;++row) {
+      if(allValid) {
+        // Cast has consumed batch. Use its dead storage only after PIPE_V,
+        // and finish all reads before the next DMA or BF16 publication.
+        auto finiteWork=naturalBuf.Get<float>(rows*D);
+        if(!oscar_official_finite::FiniteRows256(check,dst[j*D],finiteWork,rows))error=2;
+        PipeBarrier<PIPE_V>();
+      } else for(int32_t row=0;row<rows;++row) {
         if(tags.GetValue(row)!=inpage+row) {error=4;continue;}
         ReduceSum(check,dst[(j+row)*D],check[16],D);Fence<HardEvent::V_S>();
         if(!Finite(check.GetValue(0)))error=2;
@@ -786,23 +816,27 @@ template<int32_t D> class AttentionCv {
   }
   __aicore__ void LoadPrecise(int64_t start,bool value) {
     auto dst=dequantBuf.Get<float>();auto src=qBf16Buf.Get<bfloat16_t>();
-    Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
     if(kind==2) {
       const int32_t rows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,kvend-start-lane*kHalfKv)));
-      if(rows==0)return;
-      const int64_t token=requestBegin+start+lane*kHalfKv-context;
-      if(token<0 || token+rows>g.tokens) {error=1;return;}
+      const int64_t token=requestBegin+(start-context)+lane*kHalfKv;
+      if(rows==0 || token<0 || token>g.tokens-rows) {
+        if(rows!=0)error=1;
+        Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
+        return;
+      }
+      // DMA and Cast overwrite every valid row. Only a partial last
+      // subtile needs zero padding; never convert uninitialized BF16.
+      if(rows<kHalfKv)Duplicate(dst[rows*D],0.0F,(kHalfKv-rows)*D);
       // The natural unpack buffer is not used by the precise source. Reuse
       // it for contiguous BF16 rows; no extra UB or full-history buffer.
       auto batch=naturalBuf.Get<bfloat16_t>();
-      Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),kElements);
       Fence<HardEvent::V_MTE2>();
       DataCopyExtParams copy{static_cast<uint16_t>(rows),D*2,
           static_cast<uint32_t>((g.hk-1)*D*2),0,0};
       DataCopyPadExtParams<bfloat16_t> pad{false,0,0,0};
       const int64_t off=(token*g.hk+kvhead)*D;
       if(value)DataCopyPad(batch,cv[off],copy,pad);else DataCopyPad(batch,ck[off],copy,pad);
-      Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,kElements);
+      Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,rows*D);
       PipeBarrier<PIPE_V>();
       // CLUSTER_FINITE_CURRENT_V1: Cast has finished reading batch.
       // The natural BF16 staging buffer is now dead until PublishKv; its
@@ -819,6 +853,7 @@ template<int32_t D> class AttentionCv {
       PipeBarrier<PIPE_V>();
       return;
     }
+    Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
     if(kind==1) {LoadWindowRuns(start,value);return;}
     for(int32_t j=0;j<kHalfKv;++j) {
       const int64_t candidate=start+lane*kHalfKv+j;
@@ -851,7 +886,11 @@ template<int32_t D> class AttentionCv {
     const uint16_t blocks=static_cast<uint16_t>(kHalfKv*D/16);
     DataCopyParams copy{2,blocks,0,blocks};
     auto rounded=naturalBuf.Get<bfloat16_t>();
-    oscar_bf16::CastRne(rounded,src,kHistoryElements);
+    // A masked history lane has no valid metadata and owns two
+    // disjoint H16 output spans. Publish both even on workspace reuse.
+    if(liveKvRows==0)
+      Duplicate(rounded.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),kHistoryElements);
+    else oscar_bf16::CastRne(rounded,src,kHistoryElements);
     Fence<HardEvent::V_MTE3>();
     DataCopy(operands[2*(value?vOffset:kOffset)+slot*D],rounded,copy);
     Fence<HardEvent::MTE3_V>();
@@ -1042,7 +1081,7 @@ template<int32_t D> class AttentionCv {
     Fence<HardEvent::V_S>();
     LoadQueries();
     for(int64_t start=kvbegin;start<kvend;start+=kKvRows) {
-      // Four bounded 32-token subtiles fill one 128-token K/V work unit.
+      // Each KV256 tile is either staged or read directly from the current chunk.
       // Packed history is read once per subtile and reused for K and V;
       // all incomplete tail slots are published as zero before Cube QK.
       if(kind==0) {
@@ -1052,11 +1091,17 @@ template<int32_t D> class AttentionCv {
           Unpack(true);PublishHistoryKv(true,subtile);
         }
       } else {
+        const bool direct=DirectCurrent(start)>=0;
         for(int32_t subtile=0;subtile<kKvSubtiles;++subtile) {
           const int64_t subStart=start+subtile*(2*kHalfKv);
-          LoadPrecise(subStart,false);PublishKv(false,subtile);
-          LoadPrecise(subStart,true);PublishKv(true,subtile);
+          // Keep both lanes' original finite checks and K-before-V error
+          // order even when Cube can read the same BF16 operands in place.
+          LoadPrecise(subStart,false);
+          if(!direct)PublishKv(false,subtile);
+          LoadPrecise(subStart,true);
+          if(!direct)PublishKv(true,subtile);
         }
+        if(direct)Fence<HardEvent::V_MTE3>();
       }
       CrossCoreSetFlag<2,PIPE_MTE3>(kVectorReady);
       CrossCoreWaitFlag(kCubeReady);
@@ -1276,6 +1321,7 @@ template<int32_t D> class AttentionCv {
   }
   TPipe pipe;CubeMatmul mm;TBuf<TPosition::B1> residentB;
   Geometry g;
+  bool currentAligned=false;
   int32_t statsMember=0;
   SoftMaxTiling tilingCache[4];
   bool tilingReady[4]={false,false,false,false};

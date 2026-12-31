@@ -28,13 +28,46 @@ def test_generated_pipeline_sources_are_current():
 @pytest.mark.parametrize('size,resident', [(4, False), (16, False), (4, True)])
 def test_arithmetic_guards_and_independent_path_unchanged(size, resident):
     old, new = control(size), candidate(size, resident=resident)
-    for name in ('Softmax', 'Unpack', 'LoadQueries', 'LoadQueriesBatched', 'PublishRows',
-                 'PublishRowsBatched', 'PublishStatus', 'VectorTask', 'LoadClusterKv',
-                 'SpillState', 'RestoreState', 'IsClusterMember', 'Process'):
+    for name in ('Softmax', 'LoadQueries', 'LoadQueriesBatched', 'PublishRows',
+                 'PublishRowsBatched', 'PublishStatus', 'LoadClusterKv',
+                 'SpillState', 'RestoreState', 'IsClusterMember'):
         assert method(new, name) == method(old, name), name
+    unpack = method(new, 'Unpack')
+    publish = method(new, 'PublishHistoryKv')
+    if size == 16 or resident:
+        assert 'if(liveKvRows==0)return;' in unpack
+        unpack = unpack.replace('    if(liveKvRows==0)return;\n', '')
+        zero = ('    if(liveKvRows==0)\n'
+                '      Duplicate(rounded.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),kHistoryElements);\n'
+                '    else ')
+        assert zero in publish
+        publish = publish.replace(zero, '    ')
+    assert unpack == method(old, 'Unpack')
+    assert re.sub(r' *//[^\n]*\n', '', publish) == re.sub(
+        r' *//[^\n]*\n', '', method(old, 'PublishHistoryKv'))
+    if size == 4:
+        assert method(new, 'Process') == method(old, 'Process')
+    else:
+        # Only pass two may redistribute admitted history clusters.
+        assert method(new, 'Process').split('// Pass two')[0] == method(old, 'Process').split('// Pass two')[0]
+    vector = method(new, 'VectorTask')
+    if size == 16 or resident:
+        # Restore the audited direct-read edit. Everything outside operand
+        # publication (especially softmax, status and barriers) stays frozen.
+        assert vector.count('if(!direct)PublishKv(') == 2
+        assert 'const bool direct=DirectCurrent(start)>=0;' in vector
+        vector = re.sub(r'        const bool direct=DirectCurrent[(]start[)]>=0;\n|'
+                        r'        if[(]direct[)]Fence<HardEvent::V_MTE3>[(][)];\n', '', vector)
+        vector = re.sub(r'\s*//[^\n]*', '', vector)
+        vector = re.sub(r'\s*if[(]!direct[)]PublishKv', 'PublishKv', vector)
+        assert vector == re.sub(r'\s*//[^\n]*', '', method(old, 'VectorTask'))
+    else:
+        assert vector == method(old, 'VectorTask')
     old_cluster, new_cluster = method(old, 'VectorCluster'), method(new, 'VectorCluster')
     # Preserve final atomic readback, normalization, publication and completion.
     final = old_cluster[old_cluster.index('    // No final next-KV token;'):]
+    if size == 16:
+        final = final.replace('member<16;', 'member<count;')
     assert new_cluster.endswith(final)
     assert 'if(g.lazyAccInit && start==first)' in new_cluster
     assert new_cluster.count('SpillState(member);') == 2
@@ -43,9 +76,21 @@ def test_arithmetic_guards_and_independent_path_unchanged(size, resident):
 
 
 @pytest.mark.parametrize('size', [4, 16])
-def test_lazy_variant_cube_protocol_is_identical(size):
-    for name in ('CubeTask', 'CubeCluster', 'Matmul', 'MatmulAtomic'):
-        assert method(candidate(size), name) == method(control(size), name)
+def test_lazy_variant_cube_protocol(size):
+    old, new = control(size), candidate(size)
+    for name in ('Matmul', 'MatmulAtomic', 'MatmulResidentB') if size == 16 else ('Matmul', 'MatmulAtomic'):
+        assert method(new, name) == method(old, name)
+    if size == 4:
+        for name in ('CubeTask', 'CubeCluster'):
+            assert method(new, name) == method(old, name)
+        return
+    # test_explore_c16 runs the actual variable-width flag loop on the host.
+    flags = r'CrossCore(?:SetFlag<[^>]+>|WaitFlag)\([^;]+;'
+    assert re.findall(flags, method(new, 'CubeTask')) == re.findall(flags, method(old, 'CubeTask'))
+    assert 'LoadResidentB(kOffset,false,current);' in method(new, 'CubeTask')
+    assert 'LoadResidentB(vOffset,false,current,true);' in method(new, 'CubeTask')
+    assert 'MatmulResidentB(qOffset,scoreOffset,rows,kKvRows,D);' in method(new, 'CubeTask')
+    assert 'MatmulResidentB(pOffset,pvOffset,rows,D,kKvRows,false);' in method(new, 'CubeTask')
 
 
 def test_resident_variant_preserves_cross_core_order_and_bounds():
