@@ -323,7 +323,11 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     return true;
   }
   __aicore__ void LoadPackedInto(int64_t start,TBuf<TPosition::VECCALC>& destination) {
-    liveKvRows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,kvend-start-lane*kHalfKv)));
+    // All queries in this forward use the exact window after this cut.
+    // Keep KV256 execution and fences. Zero-fill the masked INT2 suffix
+    // as padding and validate only the packed rows actually consumed.
+    const int64_t historyEnd=Min64(kvend,Max64(Min64(g.sink,context),context+1-g.recent));
+    liveKvRows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,historyEnd-start-lane*kHalfKv)));
     auto packed=destination.Get<uint8_t>();
     Duplicate(packed.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),
         kHalfKv*kPackedStride/2);Fence<HardEvent::V_MTE2>();

@@ -56,12 +56,30 @@ def edit_function(text, name, edit):
     return text[:start] + edit(text[start:end]) + text[end:]
 
 
+FORWARD_CUT = "Max64(Min64(g.sink,context),context+1-g.recent)"
+
+
 def fixed_cut(text):
-    cut = "Max64(Min64(g.sink,context),context+1-g.recent)"
-    text = replace(text, "Min64(context,Max64(g.sink,firstPosition+1-g.recent))", cut, 2)
+    text = replace(text, "Min64(context,Max64(g.sink,firstPosition+1-g.recent))", FORWARD_CUT, 2)
     if "Max64(g.sink,earliestPosition+1-g.recent)" in text:
-        text = replace(text, "Max64(g.sink,earliestPosition+1-g.recent)", cut)
-    return replace(text, "Max64(g.sink,position+1-g.recent)", cut)
+        text = replace(text, "Max64(g.sink,earliestPosition+1-g.recent)", FORWARD_CUT)
+    return replace(text, "Max64(g.sink,position+1-g.recent)", FORWARD_CUT)
+
+
+def bound_history_reads(text, family):
+    """Keep full task/split bounds for clustering and FP32 reduction order."""
+    decode = family == "decode"
+
+    def bound(loader):
+        # Decode reads one contiguous band per lane, clusters read two.
+        loader = replace(loader, "kvend-", "historyEnd-", 1 if decode else 2)
+        return replace(loader, "    liveKvRows=", f"""    // All queries in this forward use the exact window after this cut.
+    // Keep KV256 execution and fences. Zero-fill the masked INT2 suffix
+    // as padding and validate only the packed rows actually consumed.
+    const int64_t historyEnd=Min64(kvend,{FORWARD_CUT});
+    liveKvRows=""")
+
+    return edit_function(text, "LoadPackedInto" if decode else "LoadPacked", bound)
 
 
 def mother(family):
@@ -76,7 +94,7 @@ def mother(family):
     text = text.replace("attention_cv_aligned_", "attention_cv_official_")
     text = text.replace("oscar_aligned_decode_launch.h", "oscar_official_decode_launch.h")
     text = text.replace("oscar_aligned_cluster_launch.h", "oscar_official_cluster_launch.h")
-    return fixed_cut(HEADER + text)
+    return bound_history_reads(fixed_cut(HEADER + text), family)
 
 
 def remove_c1_inverse(text, publish):

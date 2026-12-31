@@ -640,8 +640,12 @@ template<int32_t D> class AttentionCv {
   }
   __aicore__ void LoadPacked(int64_t start) {
     const int64_t first=start+lane*kHalfKv;
-    liveKvRows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,kvend-first))+
-        Max64(0,Min64(kHalfKv,kvend-first-2*kHalfKv)));
+    // All queries in this forward use the exact window after this cut.
+    // Keep KV256 execution and fences. Zero-fill the masked INT2 suffix
+    // as padding and validate only the packed rows actually consumed.
+    const int64_t historyEnd=Min64(kvend,Max64(Min64(g.sink,context),context+1-g.recent));
+    liveKvRows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,historyEnd-first))+
+        Max64(0,Min64(kHalfKv,historyEnd-first-2*kHalfKv)));
     auto packed=packedBuf.Get<uint8_t>();
     Duplicate(packed.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),
         kHistoryHalfKv*kPackedStride/2);Fence<HardEvent::V_MTE2>();
