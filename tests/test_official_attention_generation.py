@@ -34,7 +34,8 @@ def test_generated_sources_keep_numerical_hot_path_and_old_mothers(family):
     numerical_source = source
     if family == "decode":
         from tools.official_decode_release import transform
-        numerical_source = transform(source, reverse=True)
+        from tools.explore_decode import transform as explore_decode
+        numerical_source = transform(explore_decode(source, reverse=True), reverse=True)
         numerical_source = numerical_source.replace(
             "oscar_c16_cast::CastRne(rounded,scores,activeRows*kKvRows);",
             "oscar_bf16::CastRne(rounded,scores,activeRows*kKvRows);")

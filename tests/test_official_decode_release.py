@@ -21,7 +21,10 @@ def test_each_change_is_reversible_and_preserves_every_other_statement(group):
 def test_fixed_ownership_and_tail_fill():
     original = generated.decode()
     source = release.transform(original)
-    assert source == (generated.ROOT / "csrc/kernels/attention_cv_official_decode.cpp").read_text()
+    from tools.explore_decode import transform as explore_decode
+    serving = (generated.ROOT / "csrc/kernels/attention_cv_official_decode.cpp").read_text()
+    assert explore_decode(source) == serving
+    assert explore_decode(serving, reverse=True) == source
     for name in ("LoadQueries", "PublishRows", "Matmul", "LoadWindowRuns",
                  "PipelineConsumePv", "HistoryCubeTask", "CubeTask"):
         assert source[slice(*generated.function_bounds(source, name))] == (

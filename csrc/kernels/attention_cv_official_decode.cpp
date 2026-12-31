@@ -198,8 +198,8 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     oscar_ascend_aligned::InitIndices<D,kHalfKv>(wordIndexBuf,laneIndexBuf,
         metadataIndexBuf,maskBuf);
   }
-  __aicore__ void Matmul(int64_t a,int64_t b,int64_t c,int32_t m,int32_t n,int32_t k,
-      bool rotation=false,bool transposeB=true) {
+  __aicore__ void LoadResidentB(int64_t b,int32_t n,int32_t k,
+      bool rotation,bool transposeB) {
     // Offsets name the original FP32 arena slots, but operand rows are dense
     // BF16 within each slot. Multiplying only the slot base by2 is essential.
     // Every producer and consumer below uses that same physical contract.
@@ -211,12 +211,21 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     copy.dstNzC0Stride=256;copy.dstNzNStride=1;copy.dstNzMatrixStride=0;
     if(rotation)DataCopy(localB,rv,copy);else DataCopy(localB,operands[2*b],copy);
     Fence<HardEvent::MTE2_MTE1>();
+  }
+  __aicore__ void MatmulResidentB(int64_t a,int64_t c,int32_t m,int32_t n,
+      int32_t k,bool transposeB) {
+    auto localB=externalB.Get<bfloat16_t>();
     mm.SetOrgShape(m,transposeB?kKvRows:D,transposeB?D:kKvRows);
     mm.SetSingleShape(m,n,k);
     mm.SetTensorA(operands[2*a],false);
     mm.SetTensorB(localB,transposeB);
     mm.template IterateAll<true>(work[c]);
     mm.End();
+  }
+  __aicore__ void Matmul(int64_t a,int64_t b,int64_t c,int32_t m,int32_t n,int32_t k,
+      bool rotation=false,bool transposeB=true) {
+    LoadResidentB(b,n,k,rotation,transposeB);
+    MatmulResidentB(a,c,m,n,k,transposeB);
   }
   __aicore__ int32_t TailColumns(int64_t start) {
     if(kind==0)return kKvRows; // history pipeline shared score/P plane remains unchanged
@@ -225,13 +234,15 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
   __aicore__ void ClearPaddedScores() {
     // QK writes only TailColumns columns. All omitted scores are the same
     // +0 produced by finite Q multiplied by the old padded zero K rows.
-    // Invalid Q is still checked by unchanged LoadQueries and status logic.
+    // Softmax loads only real M rows. The inactive lane still
+    // participates in all outer cross-core handshakes.
+    const int32_t rows=static_cast<int32_t>(Max64(0,
+        Min64(kLaneRows,qcount*(g.hq/g.hk)-lane*kLaneRows)));
+    if(rows==0)return;
     auto zeros=scoreBuf.Get<float>();
     Fence<HardEvent::MTE3_V>();
-    Duplicate(zeros,0.0F,kHalfRows*kKvRows);Fence<HardEvent::V_MTE3>();
-    for(int32_t block=0;block<kRowBlocks;++block)
-      DataCopy(work[scoreOffset+(lane*kLaneRows+block*kHalfRows)*kKvRows],
-          zeros,kHalfRows*kKvRows);
+    Duplicate(zeros,0.0F,rows*kKvRows);Fence<HardEvent::V_MTE3>();
+    DataCopy(work[scoreOffset+lane*kLaneRows*kKvRows],zeros,rows*kKvRows);
     Fence<HardEvent::MTE3_V>();
   }
   __aicore__ void CubeTask() {
@@ -240,8 +251,11 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       CrossCoreWaitFlag(kVectorReady);
       Matmul(qOffset,kOffset,scoreOffset,rows,TailColumns(start),D);
       CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
+      // K and V were both published before the first kVectorReady.
+      // Overlap V upload with softmax. P is still owned by Vector.
+      LoadResidentB(vOffset,D,TailColumns(start),false,false);
       CrossCoreWaitFlag(kVectorReady);
-      Matmul(pOffset,vOffset,pvOffset,rows,D,TailColumns(start),false,false);
+      MatmulResidentB(pOffset,pvOffset,rows,D,TailColumns(start),false);
       CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
       // Vector consumes PV before the next tile may overwrite shared buffers.
       CrossCoreWaitFlag(kVectorReady);
@@ -255,7 +269,27 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     const int64_t rows=qcount*group;
     const int32_t laneBegin=lane*kLaneRows,laneEnd=(lane+1)*kLaneRows;
     const int32_t validEnd=static_cast<int32_t>(Min64(laneEnd,Max64(laneBegin,rows)));
-    for(int32_t row=laneBegin;row<validEnd;++row) {
+    if(g.hk==1 && validEnd>laneBegin) {
+      // All GQA rows of this lane form a contiguous range. Keep the
+      // original BF16 input for publication. Only validation uses FP32.
+      const int32_t count=validEnd-laneBegin;
+      static_assert(kLaneRows<=kHalfRows && kLaneRows<=kHalfKv && D==256,
+          "query validation must fit dead K/V and score scratch");
+      auto batch=naturalBuf.Get<bfloat16_t>();
+      auto dense=dequantBuf.Get<float>();
+      auto scratch=scoreBuf.Get<float>();
+      const int64_t off=(qbegin*g.hq+laneBegin)*D;
+      Fence<HardEvent::MTE3_MTE2>();Fence<HardEvent::V_MTE2>();
+      DataCopy(batch,(kind==0?qr:q)[off],count*D);
+      Fence<HardEvent::MTE2_V>();
+      Cast(dense,batch,RoundMode::CAST_NONE,count*D);
+      PipeBarrier<PIPE_V>();
+      if(!oscar_official_finite::FiniteRows256(
+          scratchBuf.Get<float>(),dense,scratch,count))error=2;
+      Fence<HardEvent::S_V>();Fence<HardEvent::V_MTE3>();
+      DataCopy(operands[2*qOffset+laneBegin*D],batch,count*D);
+      Fence<HardEvent::MTE3_MTE2>();Fence<HardEvent::MTE3_V>();
+    } else for(int32_t row=laneBegin;row<validEnd;++row) {
       const int64_t off=((qbegin+row/group)*g.hq+kvhead*group+row%group)*D;
       DataCopy(src,(kind==0?qr:q)[off],D);Fence<HardEvent::MTE2_V>();
       Cast(dst,src,RoundMode::CAST_NONE,D);PipeBarrier<PIPE_V>();
@@ -271,13 +305,12 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     // the full initialized Q tile required by the Cube contract without
     // adding one scalar/GM copy per padded row to q_len=1/4 graph replay.
     // The previous live-row MTE3 must finish before Vector reuses the scratch.
-    auto zeros=dequantBuf.Get<float>();
     Fence<HardEvent::MTE3_V>();
     for(int32_t row=validEnd;row<laneEnd;row+=kHalfKv) {
       const int32_t count=static_cast<int32_t>(Min64(kHalfKv,laneEnd-row));
-      Duplicate(zeros,0.0F,count*D);Fence<HardEvent::V_MTE3>();
       auto rounded=naturalBuf.Get<bfloat16_t>();
-      oscar_bf16::CastRne(rounded,zeros,count*D);Fence<HardEvent::V_MTE3>();
+      Duplicate(rounded.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),count*D);
+      Fence<HardEvent::V_MTE3>();
       DataCopy(operands[2*qOffset+row*D],rounded,count*D);Fence<HardEvent::MTE3_V>();
     }
   }
@@ -389,12 +422,19 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       Fence<HardEvent::MTE2_S>();
       // Invalid tags never cause a K/V read. All invalid and unused output
       // rows retain the exact initial +0, including poisoned ring slots.
-      Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),rows*D);
-      Fence<HardEvent::V_MTE2>();
+      int32_t prefix=0;
+      while(prefix<rows && tags.GetValue(prefix)==inpage+prefix)++prefix;
+      if(prefix!=rows) {
+        Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),rows*D);
+        Fence<HardEvent::V_MTE2>();
+      }
       for(int32_t begin=0;begin<rows;) {
-        if(tags.GetValue(begin)!=inpage+begin) {++begin;continue;}
-        int32_t end=begin+1;
-        while(end<rows && tags.GetValue(end)==inpage+end)++end;
+        int32_t end=prefix;
+        if(begin!=0) {
+          end=begin;
+          while(end<rows && tags.GetValue(end)==inpage+end)++end;
+        }
+        if(begin==end) {++begin;continue;}
         const int64_t off=block*g.windowStride+((windowRow+begin)*g.hk+kvhead)*D;
         DataCopyExtParams copy{static_cast<uint16_t>(end-begin),D*2,
             static_cast<uint32_t>((g.hk-1)*D*2),0,0};
@@ -409,7 +449,20 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       // physical->tag->finite for each row, K side first then V side. A later
       // bad tag must overwrite an earlier finite error, and vice versa.
       auto check=scratchBuf.Get<float>();
-      for(int32_t row=0;row<rows;++row) {
+      if(prefix==rows) {
+        // No tag error can interleave with a finite failure in this run.
+        // Cast consumed batch. Reuse it for at most 32 FP32 rows at a time.
+        constexpr int32_t chunkRows=32;
+        static_assert(kHalfKv*(D+16)*2>=chunkRows*D*4 && D==256,
+            "window finite scratch exceeds dead BF16 staging");
+        auto finiteWork=naturalBuf.Get<float>(chunkRows*D);
+        for(int32_t base=0;base<rows;base+=chunkRows) {
+          const int32_t count=static_cast<int32_t>(Min64(rows-base,chunkRows));
+          if(!oscar_official_finite::FiniteRows256(
+              check,dst[(j+base)*D],finiteWork,count))error=2;
+          Fence<HardEvent::S_V>();
+        }
+      } else for(int32_t row=0;row<rows;++row) {
         if(tags.GetValue(row)!=inpage+row) {error=4;continue;}
         ReduceSum(check,dst[(j+row)*D],check[16],D);Fence<HardEvent::V_S>();
         if(!Finite(check.GetValue(0)))error=2;
@@ -419,25 +472,28 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     }
     Fence<HardEvent::S_V>();
   }
-  __aicore__ void LoadPrecise(int64_t start,bool value) {
+  __aicore__ void LoadPrecise(int64_t start,bool value,int32_t publishRows) {
     auto dst=dequantBuf.Get<float>();auto src=qBf16Buf.Get<bfloat16_t>();
-    Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
     if(kind==2) {
       const int32_t rows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,kvend-start-lane*kHalfKv)));
-      if(rows==0)return;
       const int64_t token=requestBegin+start+lane*kHalfKv-context;
-      if(token<0 || token+rows>g.tokens) {error=1;return;}
+      if(rows==0 || token<0 || token+rows>g.tokens) {
+        if(rows!=0)error=1;
+        Duplicate(dst,0.0F,publishRows*D);PipeBarrier<PIPE_V>();
+        return;
+      }
+      if(rows<publishRows)Duplicate(dst[rows*D],0.0F,(publishRows-rows)*D);
       // The natural unpack buffer is not used by the precise source. Reuse
       // it for contiguous BF16 rows; no extra UB or full-history buffer.
       auto batch=naturalBuf.Get<bfloat16_t>();
-      Duplicate(batch.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),kElements);
+      // The live range is fully overwritten and the cast reads only it.
       Fence<HardEvent::V_MTE2>();
       DataCopyExtParams copy{static_cast<uint16_t>(rows),D*2,
           static_cast<uint32_t>((g.hk-1)*D*2),0,0};
       DataCopyPadExtParams<bfloat16_t> pad{false,0,0,0};
       const int64_t off=(token*g.hk+kvhead)*D;
       if(value)DataCopyPad(batch,cv[off],copy,pad);else DataCopyPad(batch,ck[off],copy,pad);
-      Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,kElements);
+      Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,rows*D);
       PipeBarrier<PIPE_V>();
       auto check=scratchBuf.Get<float>();
       for(int32_t row=0;row<rows;++row) {
@@ -446,6 +502,8 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       }
       return;
     }
+    // Invalid physical mappings retain zero, including padded columns.
+    Duplicate(dst,0.0F,publishRows*D);PipeBarrier<PIPE_V>();
     if(kind==1) {LoadWindowRuns(start,value);return;}
     for(int32_t j=0;j<kHalfKv;++j) {
       const int64_t candidate=start+lane*kHalfKv+j;
@@ -470,15 +528,15 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       Fence<HardEvent::V_MTE2>();
     }
   }
-  __aicore__ void PublishKv(bool value,int32_t subtile) {
+  __aicore__ void PublishKv(bool value,int32_t subtile,int32_t publishRows) {
     auto src=dequantBuf.Get<float>();
     const int64_t slot=subtile*(2*kHalfKv)+lane*kHalfKv;
     // FP32 dequant/finite checks precede the only BF16 RNE publication.
     // K/V remain natural [KV,D]; Cube handles the dtype-specific NZ16.
     Fence<HardEvent::V_MTE3>();
     auto rounded=naturalBuf.Get<bfloat16_t>();
-    oscar_bf16::CastRne(rounded,src,kElements);Fence<HardEvent::V_MTE3>();
-    DataCopy(operands[2*(value?vOffset:kOffset)+slot*D],rounded,kElements);
+    oscar_bf16::CastRne(rounded,src,publishRows*D);Fence<HardEvent::V_MTE3>();
+    DataCopy(operands[2*(value?vOffset:kOffset)+slot*D],rounded,publishRows*D);
     Fence<HardEvent::MTE3_V>();
   }
   __aicore__ void AddVisibleRange(int64_t begin,int64_t end,int64_t start,
@@ -645,14 +703,16 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       // all incomplete tail slots are published as zero before Cube QK.
       for(int32_t subtile=0;subtile<kKvSubtiles;++subtile) {
         const int64_t subStart=start+subtile*(2*kHalfKv);
-        // A live 64-row producer chunk initializes its entire tail.
-        // TailColumns rounds only to16, so skipped chunks are unread.
+        // The lane starts on a multiple of 64, so the same local
+        // 16-row rounding as TailColumns covers every row read by B1.
         if(subStart+lane*kHalfKv>=kvend)continue;
+        const int32_t publishRows=static_cast<int32_t>(
+            Min64(kHalfKv,TailColumns(start)-(subtile*2+lane)*kHalfKv));
         if(kind==0) {LoadPacked(subStart);Unpack(false);}
-        else LoadPrecise(subStart,false);
-        PublishKv(false,subtile);
-        if(kind==0)Unpack(true);else LoadPrecise(subStart,true);
-        PublishKv(true,subtile);
+        else LoadPrecise(subStart,false,publishRows);
+        PublishKv(false,subtile,publishRows);
+        if(kind==0)Unpack(true);else LoadPrecise(subStart,true,publishRows);
+        PublishKv(true,subtile,publishRows);
       }
       if(TailColumns(start)<kKvRows)ClearPaddedScores();
       CrossCoreSetFlag<2,PIPE_MTE3>(kVectorReady);
@@ -701,7 +761,11 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     const int64_t slot=subtile*(2*kHalfKv)+lane*kHalfKv;
     Fence<HardEvent::V_MTE3>();
     auto rounded=naturalBuf.Get<bfloat16_t>();
-    oscar_bf16::CastRne(rounded,dequantBuf.Get<float>(),kElements);
+    // A fully masked lane has no live scale or code. Publish +0 for
+    // the entire B1 footprint without unpacking or converting dummy rows.
+    if(liveKvRows==0)
+      Duplicate(rounded.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),kElements);
+    else oscar_bf16::CastRne(rounded,dequantBuf.Get<float>(),kElements);
     Fence<HardEvent::V_MTE3>();
     DataCopy(operands[2*((value?vOffset:kOffset)+buffer*(2*kKvRows*D))+slot*D],
         rounded,kElements);
@@ -714,7 +778,7 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       error=0;
       LoadPackedInto(start+sub*(2*kHalfKv),packedInput);
       pendingLive[sub]=liveKvRows;
-      PipelineUnpack(packedInput,false);
+      if(liveKvRows)PipelineUnpack(packedInput,false);
       pendingKeyError[sub]=error;
       PipelinePublishKv(false,sub,buffer);
     }
@@ -725,7 +789,7 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     for(int32_t sub=0;sub<kKvSubtiles;++sub) {
       auto& packedInput=sub==0?packedBuf:packedNextBuf;
       error=0;liveKvRows=pendingLive[sub];
-      PipelineUnpack(packedInput,true);
+      if(liveKvRows)PipelineUnpack(packedInput,true);
       pendingValueError[sub]=error;
       PipelinePublishKv(true,sub,buffer);
     }
@@ -761,8 +825,10 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       CrossCoreWaitFlag(kKvReady);
       Matmul(qOffset,kOffset+buffer*(2*kKvRows*D),scoreOffset,rows,kKvRows,D);
       CrossCoreSetFlag<2,PIPE_FIX>(kScoreReady);
+      // kKvReady protects this V. Vector prefetches into buffer^1.
+      LoadResidentB(vOffset+buffer*(2*kKvRows*D),D,kKvRows,false,false);
       CrossCoreWaitFlag(kPReady);
-      Matmul(pOffset,vOffset+buffer*(2*kKvRows*D),pvOffset,rows,D,kKvRows,false,false);
+      MatmulResidentB(pOffset,pvOffset,rows,D,kKvRows,false);
       CrossCoreSetFlag<2,PIPE_FIX>(kPvReady);
       // Next QK may overwrite score/P after this PV has finished reading it.
       // The next PReady cannot be sent before Vector consumes this PV, so
@@ -781,8 +847,10 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     LoadPageMap();
     for(int32_t sub=0;sub<kKvSubtiles;++sub) {
       LoadPacked(kvbegin+sub*(2*kHalfKv));
-      Unpack(false);PipelinePublishKv(false,sub,0);
-      Unpack(true);PipelinePublishKv(true,sub,0);
+      if(liveKvRows)Unpack(false);
+      PipelinePublishKv(false,sub,0);
+      if(liveKvRows)Unpack(true);
+      PipelinePublishKv(true,sub,0);
     }
     CrossCoreSetFlag<2,PIPE_MTE3>(kKvReady);
     int32_t buffer=0;
