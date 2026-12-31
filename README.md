@@ -6,7 +6,7 @@
 
 ## 探索分支
 
-`oscar-0.30.0-explore` 在纯 OSCAR 上优化 TP4 缓存布局、MTP 与前缀恢复。使用下方默认的 64/256 窗口和 MTP3 时，目标机型自动选择紧凑布局。启动时核对 `[oscar] KV_LAYOUT layout=compact_gdn`。本分支更新了 AscendC 读取器，切换后请重新编译安装并重启服务。详见 [布局、容量模型与验证步骤](docs/OSCAR_030_EXPLORE.md) 和 [配对精度工具](docs/VERIFY_OSCAR_PATHS.md)。
+`oscar-0.30.0-explore` 在纯 OSCAR 上优化 TP4 缓存布局、MTP 与前缀恢复。使用下方默认的 64/256 窗口和 MTP3 时，目标机型自动选择紧凑布局。启动时核对 `[oscar] KV_LAYOUT layout=compact_gdn`。本分支更新了 AscendC 读取器，切换后请重新编译安装并重启服务。详见 [布局、容量模型与验证步骤](docs/OSCAR_030_EXPLORE.md)、[Attention 内核对照](docs/OSCAR_030_EXPLORE.md#attention-内核对照) 和 [配对精度工具](docs/VERIFY_OSCAR_PATHS.md)。
 
 ## 核心特性
 
@@ -28,7 +28,7 @@
 git clone --branch oscar-0.30.0-explore --single-branch --depth 1 https://github.com/zbytea/oscar-offload-vllm-ascend0.30.git
 cd oscar-offload-vllm-ascend0.30
 
-# 编译 AscendC 算子并安装插件（推荐 -e 可编辑模式，后续 git pull 即生效）
+# 编译 AscendC 算子并安装插件（推荐 -e 可编辑模式，仅改 Python 时拉取即生效，算子更新后须重装并重启）
 pip install --no-build-isolation --no-deps -e .
 ```
 
