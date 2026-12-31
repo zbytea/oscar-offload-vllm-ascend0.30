@@ -4,6 +4,10 @@
 
 ---
 
+## 探索分支
+
+`oscar-0.30.0-explore` 在纯 OSCAR 上优化 TP4 缓存布局、MTP 与前缀恢复。使用下方默认的 64/256 窗口和 MTP3 时，目标机型自动选择紧凑布局。启动时核对 `[oscar] KV_LAYOUT layout=compact_gdn`。本分支更新了 AscendC 读取器，切换后请重新编译安装并重启服务。详见 [布局、容量模型与验证步骤](docs/OSCAR_030_EXPLORE.md) 和 [配对精度工具](docs/VERIFY_OSCAR_PATHS.md)。
+
 ## 核心特性
 
 - **标准 `vllm serve` 插件化集成**：通过 `--enable-oscar` / `--no-enable-oscar` 开关启用或关闭（默认关闭），通过 `--oscar-config '{...}'` 灵活配置旋转矩阵路径、校准参数等。
@@ -21,7 +25,7 @@
 在已安装 `torch`、`torch_npu`、CANN、`vllm`、`vllm-ascend v0.30.0`（以及开启卸载时所需的 `memcache` / `pyzmq`）的昇腾环境中：
 
 ```bash
-git clone --single-branch --depth 1 https://github.com/zbytea/oscar-offload-vllm-ascend0.30.git
+git clone --branch oscar-0.30.0-explore --single-branch --depth 1 https://github.com/zbytea/oscar-offload-vllm-ascend0.30.git
 cd oscar-offload-vllm-ascend0.30
 
 # 编译 AscendC 算子并安装插件（推荐 -e 可编辑模式，后续 git pull 即生效）
