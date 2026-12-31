@@ -28,7 +28,7 @@
 
 ## 物理页和调度
 
-- [调度与映射](../oscar_ascend/integration/mixed_length.py)沿用同一个 BlockPool、请求页表、自由链表、引用计数、回收和写时复制队列。单线程调度器在一次请求相关的方法调用内选用对应 FULL 规格，在退出时恢复。升级 vLLM 时需复查这些调用点和线程模型。
+- [调度与映射](../oscar_ascend/integration/mixed_length.py)沿用同一个 BlockPool、请求页表、自由链表、引用计数、回收和写时复制队列。无卸载、已登记请求数不超过最大并发且全部固定为 BF16 时，单线程调度器在 `schedule`、`update_from_output` 入口各切换一次原生 FULL 规格，退出时恢复。两个入口分别判断当前请求，防止两次调用之间混入长请求。混排、超长等待队列和启用卸载时按请求选择规格。升级 vLLM 时需复查这些调用点和线程模型。
 - TP4 开启 APC 时，原生页在两个 384 KiB 区域分别存放 K、V，容量为 768 tokens。OSCAR 页在相同位置存放 INT2 数据和精确窗口，容量为 2304 tokens。模型和 KV backing 均只分配一次。每个物理 ID 在同一时间只属于一个组。
 - TP8 复制 KV 头时，快照区放大到可容纳同一页的 K、V。默认窗口和 MTP3 下物理页由 545312 增到 605184 字节。原生每页 384 tokens，OSCAR 开启 APC 后每页 1152 tokens。此配置必须单独核算可用页数。
 - 调度器和卸载组件使用物理 ID。worker 按行转换为 128-token 的内核块，跟随原生行交换与压缩。TP4 每个 BF16 页展开 6 块，每个 OSCAR 页展开 18 块。TP8 原生每页使用 3 块，跨过同页的另一半。
@@ -74,6 +74,15 @@
 
 使用 Ascend 0.30 默认的 ACLGraphWrapper。手动启用的 BreakableACLGraphWrapper 只按尺寸索引图，可能拿错路由，因此 mixed 在这种 FULL 捕获前会明确报错。每个图尺寸区分原生、OSCAR 和混合三类，多请求图才需要混合路径。路由比例和顺序变化复用同一混合图。Eager 和 MTP 缓存按设备、流、路由和 CPU 查询边界复用索引，连续行直接切片。每轮更新有效槽位、长度和物理页表，避免引用上轮的接受位置。
 
+### 短请求的后两轮 MTP
+
+默认 `candidate` 在普通 TP、DP1、PP1、PCP1、DCP1 的单 FULL 层稠密 Qwen3.5 MTP 上尝试裁剪。主模型和第一轮 MTP 需要完整的 token 序列。第二、三轮每个请求只需要一行，Ascend 0.30 的 eager 草稿仍可能按首轮行数执行。以并发 32、每请求验证 4 个 token 为例，后两轮各从 128 行缩到 32 行，三轮草稿模型共从 384 行缩到 192 行。输入行数不能直接换算成吞吐收益。
+
+- 纯短和混排都在草稿模型入口裁剪输入、位置、隐藏状态和可选的嵌入。保留原始请求顺序及丢弃槽位，调用结束恢复上下文。只有实际形状、模型和并行方式都通过检查才裁剪。草稿图、首轮、捕获、并行草稿和不支持的通信组合沿用原路径。
+- 同一步内复用 worker 已排好序的请求路由。换行后重新取路由，更新请求列表后丢弃上一步结果。纯短时跳过 OSCAR 写槽所需的设备端位置计算。原生 BNSD 和默认 KV 视图在初始化时绑定到同一个物理池。
+- 异步拒绝采样仍需校正原生 FIA 读取的长度。满足条件时先构造后两轮的独立 CPU 长度副本，首次执行后续 BF16 Attention 前再等接受数，两个草稿轮次共用这一批接受数。混排同时更新原生子批，INT2 继续使用已校正的设备长度。缺少完整异步计数时沿用即时校正。
+- GDN 分组、前缀边界、保留策略以及卸载对象格式与 `f7b5d13` 相同。原生检查点策略在初始化时构建，常规 decode 无需重复创建。
+
 ### 统一解码算子
 
 主模型混合 FULL 图在 V4、D256、GQA 比例不超过 8、每请求查询长度不超过 4 时使用统一读取。其它几何仍走原有双后端混合图。纯短批、纯长批、混合预填充和 MTP 草稿沿用各自的原始 Attention 后端。
@@ -87,13 +96,20 @@
 
 ## 服务日志
 
-`oscar-0.30.0-explore` 包含新算子。从旧版升级后在原昇腾环境执行 `pip install --no-build-isolation --no-deps -e .` 并重启。可在 `vllm serve` 日志中搜索 `MIXED_`。
+已在 `f7b5d13` 上做过可编辑安装的服务，拉取本轮 Python 更新后重启所有 worker 即可。从较早版本或非可编辑安装升级时，在原昇腾环境执行 `python -m pip install --no-build-isolation --no-deps -e .` 并重启。可直接检查 `vllm serve` 日志。
+
+```bash
+grep -E 'MIXED_CONFIG|KV_LAYOUT|MIXED_ROUTES|MTP_COMPACT|MIXED_LATENCY|Running:|Mean acceptance length|[Pp]reempt|ERROR' server.log
+```
 
 | 记录 | 含义 |
 | --- | --- |
 | `MIXED_CONFIG` | TP0 加载的插件路径、配置文件、阈值和运行模式。`mode=all_oscar` 表示所有请求都使用 OSCAR。 |
 | `MIXED_ROUTES` | 调度器每次汇总时打印累计注册数。来自请求上固定的路由标记，含未完成请求。对应统计 JSONL 的 `REQUEST_REGISTERED.mixed_route`。 |
 | `MIXED_LATENCY` | 按请求固定路由分别汇总成功结束的非流式输入请求。TTFT 从调度器登记算到首次输出，TPOT 为首末输出间隔除以输出 token 数减一，再按请求平均。只有一个输出 token 时不计 TPOT。 |
+| `MTP_COMPACT` | TP0 首次完成裁剪时记录 `result=applied`，输入形状或模型检查不通过时记录 `result=kept_padded` 及原因。按路由和结果各打印一次。 |
+
+例如 `MTP_COMPACT route=native result=applied draft_index=1 input_rows=128 live_rows=32` 表示一个纯短批次在第二轮实际按 32 行完成了草稿模型前向。行数随负载变化。没出现这条日志时，先查看是否有需要裁剪的后续 eager 草稿和 `kept_padded`，仅凭 `MIXED_ROUTES` 无法确认裁剪。`route=mixed` 的成功日志可以确认至少有一次长短混排的后续草稿完成裁剪。
 
 正常请求不打印逐请求、批次、预填充、图捕获或回放明细。`MTP_DISCARD_BRIDGE` 仅由 TP0 在首次处理 OSCAR 后续草稿丢弃掩码时打印。`requests` 表示整批请求数，可能包含原生行。
 
@@ -106,6 +122,16 @@
 `decode batches=0` 表示统计窗口内没有纯解码批次，同批仍可包含解码请求。对比纯短请求和混合负载下原生路径的 `MIXED_LATENCY`，观察长预填充对短请求的影响。聚合生成吞吐本身不能量化某个算子的耗时。
 
 ## 真机验收
+
+CPU 上执行 `python -m pytest -q -s tests/test_fast_mixed_scheduler.py -k 10k` 可复现规格切换对照。对照组仅去掉两个外层作用域，沿用相同的页池、分流、逐请求切换和随机种子。测试逐步比较运行队列顺序、每条请求实际调度的 token 数，并输出进入 BF16 规格的次数。
+
+建议先关卸载，固定 DP1、TP4、并发 32、输出 512、MTP3、相同输入顺序和请求速率。在独立服务上分别跑原生、`f7b5d13` mixed 和当前 mixed。用不含测试前缀的请求预热，把启动和图捕获排除在计时外。每轮从相同缓存状态开始，避免上一轮请求人为抬高命中。建议每组至少测三次，取中位数并保留每轮结果。
+
+| 数据 | 关注项 |
+| --- | --- |
+| `10k_100` | 排除预热请求后按计数增量确认 100 条原生、0 条 INT2。看并发能否跑满 32，再对比客户端的 duration、TTFT、TPOT、吞吐与原生的差距，记录服务端 MTP 接受长度。 |
+| `biz-32k-80` | 同时对照全 OSCAR，按相同顺序提交 230 条，核对实际路由、前缀命中率和总耗时。 |
+| `mixed_length_gsm8k` 两轮 | 65 条再重复一次，第二轮保留第一轮的缓存，核对两类请求的完成数、延迟和命中。 |
 
 先在已编译的目标环境运行真实设备对照测试。下面沿用仓库既有的测试环境变量和 configs/target.json 中的卡号，服务启动无需这些变量。
 

@@ -886,8 +886,11 @@ def _patch_mtp_proposer(module: ModuleType) -> None:
                     "num_rejected_tokens_gpu", args[rejected_index] if rejected_index is not None and rejected_index < len(args) else None)
                 scheduled = None if dummy else kwargs.get(
                     "scheduler_output", args[scheduler_index] if scheduler_index is not None and scheduler_index < len(args) else None)
+                step = getattr(proposer.runner, "_oscar_mixed_step", None)
+                native_only = not dummy and step is not None and step.native_only(proposer.runner.input_batch)
                 with native_draft_scope(proposer, dummy=dummy, common=common, rejected_tokens=rejected,
-                                        native_corrects_lengths=native_corrects_lengths, scheduler_output=scheduled):
+                                        native_corrects_lengths=native_corrects_lengths, scheduler_output=scheduled,
+                                        native_only=native_only):
                     return original(proposer, *args, **kwargs)
             return wrapped
         return decorate
@@ -1513,6 +1516,8 @@ def unregister() -> None:
     for patch in (*_patches, *_cli_patches):
         if patch.owner.__dict__.get(patch.name) is not patch.replacement:
             raise OscarHookConflictError(f"cannot restore externally changed {patch.owner.__name__}.{patch.name}")
+    from .integration.mixed_length import unregister_schedulers
+    unregister_schedulers()
     for leases in _prefix_checkpoint_leases:
         leases.release_all()
     _prefix_checkpoint_leases.clear()

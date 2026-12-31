@@ -329,6 +329,7 @@ class LayerState:
     compact: Any = None
     mtp_identity: bool = False
     native_kv: Any = None
+    native_bnsd_kv: Any = None
 
 
 @dataclass(frozen=True)
@@ -1016,7 +1017,10 @@ class AscendRuntimeProvider:
             if getattr(self, "mixed_length", False):
                 from .integration.mixed_length import native_views
                 state = self.layers[name]
-                self.layers[name] = replace(state, native_kv=native_views(state))
+                # Both native backends alias the same pool. Bind views once
+                # instead of constructing two views for every layer call.
+                self.layers[name] = replace(state, native_kv=native_views(state),
+                                            native_bnsd_kv=native_views(state, bnsd=True))
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,

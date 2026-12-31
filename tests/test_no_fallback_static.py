@@ -69,6 +69,7 @@ def test_online_hooks_do_not_copy_device_data_to_host():
         ("current_only_dispatch", "dispatch_current_suffix"): {"cpu_starts[1:].tolist()"},
         ("mixed_attention", "compact"): {"cpu.tolist()", "cpu[1:].tolist()", "lengths.tolist()"},
         ("mixed_attention", "masked_decode"): {"staging.numpy()"},
+        ("draft_discard", "finish_native_draft_metadata"): {"lengths.tolist()"},
         # Isolated diagnostics read status and ticks only outside graph capture.
         ("c16_breakdown", "_compare"): {"torch.all(original_args[13] == 0).item()"},
         ("c16_breakdown", "paired"): {"ticks.cpu()", "ticks.cpu().tolist()"},
@@ -76,10 +77,15 @@ def test_online_hooks_do_not_copy_device_data_to_host():
     for path in (ROOT / "oscar_ascend/integration").rglob("*.py"):
         tree = ast.parse(path.read_text())
         functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
-        if path.stem == "current_attention":
-            mirror = next(f for f in functions if f.name == "current_cumulative_lengths")
+        guarded_mirrors = {
+            "current_attention": ("current_cumulative_lengths", "starts.device.type"),
+            "draft_discard": ("finish_native_draft_metadata", "lengths.device.type"),
+        }
+        if path.stem in guarded_mirrors:
+            function, device = guarded_mirrors[path.stem]
+            mirror = next(f for f in functions if f.name == function)
             assert any(isinstance(node, ast.Compare)
-                       and ast.unparse(node.left) == "starts.device.type"
+                       and ast.unparse(node.left) == device
                        and isinstance(node.ops[0], ast.NotEq)
                        and ast.literal_eval(node.comparators[0]) == "cpu"
                        for node in ast.walk(mirror))

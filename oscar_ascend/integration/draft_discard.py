@@ -36,6 +36,7 @@ class _DraftScope:
     native_corrects_lengths: bool = False
     padded_verification: bool = False
     scheduled_drafts: object = None
+    native_only: bool = False
 
     @cached_property
     def cpu_rejections(self):
@@ -60,7 +61,7 @@ _scope = ContextVar("oscar_native_draft_discard", default=None)
 
 @contextmanager
 def native_draft_scope(proposer, *, dummy=False, common=None, rejected_tokens=None,
-                       native_corrects_lengths=False, scheduler_output=None):
+                       native_corrects_lengths=False, scheduler_output=None, native_only=False):
     """Keep each native proposal's mask/order within its synchronous call.
 
     The mask is the native fixed device buffer, not a cached derived mask.
@@ -87,28 +88,48 @@ def native_draft_scope(proposer, *, dummy=False, common=None, rejected_tokens=No
         if (lens.shape != (requests,) or starts.shape != (requests + 1,)
                 or lens.device != mask.device or starts.device != mask.device):
             raise OscarReadinessError("native MTP logical cache metadata does not match request rows")
-        rejected = torch.zeros_like(lens) if rejected_tokens is None else rejected_tokens
-        if (not torch.is_tensor(rejected) or rejected.shape != (requests,)
+        rejected = rejected_tokens
+        if rejected is not None and (
+                not torch.is_tensor(rejected) or rejected.shape != (requests,)
                 or rejected.device != lens.device or rejected.dtype not in (torch.int32, torch.int64)):
             raise OscarReadinessError("native MTP rejected counts do not match request rows")
-        qlen = starts[1:] - starts[:-1]
-        invalid_counts = ((rejected < 0) | (rejected >= qlen) | (lens < qlen))
-        accepted_end = lens.to(torch.int64) - rejected.to(torch.int64)
+        # Only the OSCAR slot writer consumes these device tensors. Native
+        # FIA still needs the CPU rejection correction below.
+        if not native_only:
+            if rejected is None:
+                rejected = torch.zeros_like(lens)
+            qlen = starts[1:] - starts[:-1]
+            invalid_counts = ((rejected < 0) | (rejected >= qlen) | (lens < qlen))
+            accepted_end = lens.to(torch.int64) - rejected.to(torch.int64)
     token = _scope.set(_DraftScope(
         proposer, mask, requests, dummy, accepted_end, invalid_counts, native_corrects_lengths,
         padded_verification=rejected_tokens is not None,
-        scheduled_drafts=getattr(scheduler_output, "scheduled_spec_decode_tokens", None)))
+        scheduled_drafts=getattr(scheduler_output, "scheduled_spec_decode_tokens", None),
+        native_only=native_only))
     try:
         yield
     finally:
         _scope.reset(token)
 
 
-def native_fia_draft_view(common, draft_index):
-    """Keep v0.30 native FIA's CPU read length aligned with the device writer."""
+def _fia_correction_scope(draft_index):
     scope = _scope.get()
     if (not draft_index or scope is None or scope.dummy or not scope.native_corrects_lengths
             or not scope.padded_verification or getattr(scope.proposer, "parallel_drafting", False)):
+        return None
+    return scope
+
+
+def _correct_fia_lengths(lengths, rejected, scope):
+    # Optimistic and accepted lengths can wrap at different iterations.
+    live = lengths[:scope.requests]
+    live.sub_(rejected).sub_(1).remainder_(scope.proposer.max_model_len).add_(1)
+
+
+def native_fia_draft_view(common, draft_index):
+    """Keep v0.30 native FIA's CPU read length aligned with the device writer."""
+    scope = _fia_correction_scope(draft_index)
+    if scope is None:
         return common
     # _propose subtracts rejections only from seq_lens. Ascend's builder
     # prefers the uncorrected CPU mirror. Leave the original intact because
@@ -126,11 +147,77 @@ def native_fia_draft_view(common, draft_index):
         view._seq_lens_cpu = view.seq_lens_cpu = None
     else:
         corrected = mirror.clone()
-        # Optimistic and accepted lengths can wrap at different iterations.
-        live = corrected[:scope.requests]
-        live.sub_(rejected).sub_(1).remainder_(scope.proposer.max_model_len).add_(1)
+        _correct_fia_lengths(corrected, rejected, scope)
         view._seq_lens_cpu = view.seq_lens_cpu = corrected
     return view
+
+
+def build_native_draft_metadata(builder, common, draft_index, flags):
+    """Overlap the v0.30 count copy with the first eager draft.
+
+    The proposer builds all rounds before calling the model. For one-query
+    dense MTP the builder uses query boundaries to split rows, and the KV
+    lengths are consumed by FIA only during forward. Keep graph, dummy and
+    synchronous paths on the immediate correction contract.
+    """
+    scope = _fia_correction_scope(draft_index)
+    if (scope is None or getattr(scope.proposer, "method", None) != "mtp"
+            or getattr(scope.proposer, "use_cuda_graph", True)
+            or not scope.scheduled_drafts
+            or getattr(scope.proposer.runner, "valid_sampled_token_count_event", None) is None
+            or common.max_query_len != 1 or common.num_actual_tokens != scope.requests
+            or len(flags) != scope.requests):
+        return builder.build_for_drafting(native_fia_draft_view(common, draft_index), draft_index)
+    runner = scope.proposer.runner
+    previous = getattr(runner.input_batch, "prev_sampled_token_ids", None)
+    counts = getattr(runner, "valid_sampled_token_count_cpu", None)
+    # Match v0.30 _get_valid_sampled_token_count before deferring. If it
+    # cannot return B values, let the native builder select the real lengths.
+    if (previous is None or previous.shape[0] != scope.requests or counts is None
+            or counts.shape[0] < scope.requests):
+        return builder.build_for_drafting(native_fia_draft_view(common, draft_index), draft_index)
+    mirror = common._seq_lens_cpu
+    if mirror is None:
+        mirror = common.seq_lens_cpu
+    if mirror is None:
+        # The native builder will read the already-corrected device tensor.
+        return builder.build_for_drafting(common, draft_index)
+    # Never mutate the proposer's optimistic lengths. It still needs them
+    # when constructing the next draft, and both rounds may coexist.
+    view = copy(common)
+    view._seq_lens_cpu = view.seq_lens_cpu = mirror.clone()
+    native = builder.build_for_drafting(view, draft_index)
+    native._oscar_pending_fia = (scope, flags)
+    return native
+
+
+def finish_native_draft_metadata(native):
+    """Resolve once per round before the first BF16 attention reader."""
+    pending = getattr(native, "_oscar_pending_fia", None)
+    if pending is None:
+        return
+    scope, flags = pending
+    if scope is not _scope.get():
+        raise OscarReadinessError("deferred native MTP lengths escaped the current proposal")
+    # The event and the pinned count buffer are shared between proposals,
+    # never between live scopes. cpu_rejections waits once for both rounds.
+    lengths = native.seq_lens
+    if lengths.device.type != "cpu":
+        raise OscarReadinessError("deferred native MTP correction requires a CPU length mirror")
+    rejected = scope.cpu_rejections
+    if rejected is None:
+        raise OscarReadinessError("native MTP count buffer changed during the current proposal")
+    _correct_fia_lengths(lengths, rejected, scope)
+    native.seq_lens_cpu = lengths
+    native.seq_lens_list = lengths.tolist()
+    if hasattr(native, "oscar_parts"):
+        # Disjoint native rows were gathered before the count was ready.
+        # Rebind them to the corrected lengths in the same request order.
+        short = native.oscar_parts[0]
+        rows = [i for i, selected in enumerate(flags) if selected]
+        short.seq_lens = short.seq_lens_cpu = lengths[rows]
+        short.seq_lens_list = [native.seq_lens_list[i] for i in rows]
+    del native._oscar_pending_fia
 
 
 def later_draft_slot_copy(common, *, draft_index=None, capture=False, require_scope=False):
@@ -157,6 +244,8 @@ def later_draft_slot_copy(common, *, draft_index=None, capture=False, require_sc
         raise OscarReadinessError("later MTP slots are not the native draft group's fixed buffer")
     if index == 0:
         return source
+    if scope.native_only and not scope.dummy:
+        raise OscarReadinessError("OSCAR draft slots requested for an all-native proposal")
     native = groups[index]
     if (source.ndim != 1 or source.stride() != (1,)
             or source.dtype not in (torch.int32, torch.int64)

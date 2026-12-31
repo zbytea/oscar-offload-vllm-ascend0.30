@@ -116,8 +116,15 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         if state is not None:
             native = self._native.build_for_graph_capture(common, state)
         elif draft_index is not None:
-            from .draft_discard import native_fia_draft_view
-            native = self._native.build_for_drafting(native_fia_draft_view(common, draft_index), draft_index)
+            from .draft_discard import build_native_draft_metadata
+            native = build_native_draft_metadata(self._native, common, draft_index, flags)
+            # Only a real, unpadded, one-query-per-request draft may trim
+            # the predictor. Keep the full native metadata for the proposer.
+            if (draft_index > 0 and flags and common.max_query_len == 1
+                    and common.num_actual_tokens == common.num_reqs == len(flags)):
+                native.oscar_draft_index = draft_index
+                native.oscar_draft_rows = common.num_actual_tokens
+                native.oscar_draft_inputs = common.num_input_tokens
         else:
             native = self._native.build(0, common)
         native.oscar_route = mode

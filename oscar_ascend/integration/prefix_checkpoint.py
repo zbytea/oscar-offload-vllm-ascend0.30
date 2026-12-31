@@ -11,7 +11,7 @@ Archive #37-49/#171: retain the existing prompt checkpoint with native pool
 references until its request is freed. Never copy or manufacture GDN states.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from math import lcm
 
@@ -23,21 +23,34 @@ class PrefixCheckpointPolicy:
     full_lookup_blocks: tuple[tuple[int, bool], ...]
 
     native_alignment: int | None = None
+    _native: "PrefixCheckpointPolicy | None" = field(
+        init=False, default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        # The router switches between two immutable policies for the whole
+        # scheduler lifetime, including speculative rollback and preemption.
+        size = self.native_alignment
+        if size is not None:
+            blocks = tuple((size, drop) for _, drop in self.full_lookup_blocks)
+            object.__setattr__(self, "_native", PrefixCheckpointPolicy(
+                size, self.state_block_tokens, blocks))
 
     def for_request(self, request):
-        if self.native_alignment is None or not getattr(request, "_oscar_native", False):
-            return self
-        size = self.native_alignment
-        return PrefixCheckpointPolicy(size, self.state_block_tokens,
-                                      tuple((size, drop) for _, drop in self.full_lookup_blocks))
+        if self._native is not None and getattr(request, "_oscar_native", False):
+            return self._native
+        return self
 
     def terminal_position(self, num_tokens: int) -> int:
         # KVCacheManager queries L-1 to recompute logits. Each EAGLE FULL
         # group additionally needs one whole page of lookahead. Using L
         # here would miss again when the prompt ends exactly on a page.
         readable = max(num_tokens - 1, 0)
-        limit = min(max(readable // block - int(drop), 0) * block
-                    for block, drop in self.full_lookup_blocks)
+        if len(self.full_lookup_blocks) == 1:
+            block, drop = self.full_lookup_blocks[0]
+            limit = max(readable // block - int(drop), 0) * block
+        else:
+            limit = min(max(readable // block - int(drop), 0) * block
+                        for block, drop in self.full_lookup_blocks)
         return limit // self.alignment_tokens * self.alignment_tokens
 
 
@@ -210,7 +223,6 @@ def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
     No computation, cache registration, state copy or rollback is performed
     here: all remain in the native scheduler/manager/runner.
     """
-    policy = scheduler._oscar_prefix_checkpoint_policy.for_request(request)
     computed = (request.num_computed_tokens + num_new_local_computed_tokens
                 + num_external_computed_tokens)
     prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
@@ -220,6 +232,7 @@ def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
     # do not apply a second, different splitter to those spans here.
     if getattr(request, "has_encoder_inputs", False):
         return None
+    policy = scheduler._oscar_prefix_checkpoint_policy.for_request(request)
     # Mid-block resumption (e.g., preemption at an unaligned token count in
     # kv_both mode where Ascend's consumer bypass skips native alignment):
     # stop at the next GDN state-block boundary so cache_blocks never hashes

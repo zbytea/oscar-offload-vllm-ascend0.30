@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from functools import wraps
 from math import lcm
 import os
+from weakref import WeakSet
 
 DEFAULT_THRESHOLD = 16 * 1024
 KERNEL = 128
@@ -149,47 +150,86 @@ def install_scheduler(scheduler):
     bind_geometry(scheduler, changes)
 
 
+_scheduler_hooks = WeakSet()
+_INHERITED = object()
+
+
+def _install_hook(owner, name, wrapper):
+    # Instance wrappers can hold a bound copy of a class-level stats hook.
+    # Uninstall both kinds of patch, without keeping old schedulers alive.
+    wrapper._oscar_binding = (owner, name, vars(owner).get(name, _INHERITED))
+    setattr(owner, name, wrapper)
+    _scheduler_hooks.add(wrapper)
+
+
+def unregister_schedulers():
+    for fn in tuple(_scheduler_hooks):
+        owner, name, previous = fn._oscar_binding
+        if vars(owner).get(name) is fn:
+            if previous is _INHERITED:
+                delattr(owner, name)
+            else:
+                setattr(owner, name, previous)
+    _scheduler_hooks.clear()
+
+
 def bind_geometry(scheduler, changes):
+    """Share one BF16 scope across a standalone, all-short scheduler call.
+
+    The v0.30 scheduler owns the request map on a single thread. Both
+    schedule and async update can use a request-specific geometry, but the
+    call boundary must always restore the previous one. Never carry an
+    assumption about live routes from a scheduled frame to its completion.
+    """
     manager = scheduler.kv_cache_manager
-    original = [(obj, name, getattr(obj, name)) for obj, name, _ in changes]
+    original = tuple((obj, name, getattr(obj, name)) for obj, name, _ in changes)
+    layouts = (original, tuple(changes))
     active = False
 
     @contextmanager
-    def native_scope():
+    def scope(native):
         nonlocal active
-        active = True
+        previous = active
+        active = native
         try:
-            for obj, name, value in changes:
+            for obj, name, value in layouts[native]:
                 setattr(obj, name, value)
             yield
         finally:
-            for obj, name, value in original:
+            for obj, name, value in layouts[previous]:
                 setattr(obj, name, value)
-            active = False
+            active = previous
 
     def bind(owner, method, arg):
         fn = getattr(owner, method, None)
         if fn is None:
             return
+        lookup = method.startswith("get_computed_blocks")
 
         @wraps(fn)
         def routed(*args, **kwargs):
-            if active:
-                return fn(*args, **kwargs)
             item = args[0] if args else kwargs[arg]
             if isinstance(item, str):
                 item = scheduler.requests.get(item)
-            if not getattr(item, "_oscar_native", False):
-                return fn(*args, **kwargs)
-            with native_scope():
+            # Inherit an enclosing scope for already-retired request IDs
+            # and shared empty lookup objects, which have no route marker.
+            native = getattr(item, "_oscar_native", active)
+            if native is None:
+                native = active
+            if native == active:
                 result = fn(*args, **kwargs)
-                if method.startswith("get_computed_blocks") and result is not None:
-                    # The connector may truncate a lookup after this scope.
-                    blocks = result[0]
-                    if blocks is not manager.empty_kv_cache_blocks:
-                        blocks._oscar_native = True
-                return result
-        setattr(owner, method, routed)
+            else:
+                # Explicit nested calls (even for a different request) must
+                # always see the geometry recorded before its first hash.
+                with scope(native):
+                    result = fn(*args, **kwargs)
+            if lookup and native and result is not None:
+                # The connector may truncate a lookup after this scope.
+                blocks = result[0]
+                if blocks is not manager.empty_kv_cache_blocks:
+                    blocks._oscar_native = True
+            return result
+        _install_hook(owner, method, routed)
 
     for name in ("get_computed_blocks", "get_computed_blocks_for_connector",
                  "allocate_slots", "cache_blocks", "estimate_cached_tokens",
@@ -201,16 +241,72 @@ def bind_geometry(scheduler, changes):
     bind(manager, "truncate_computed_blocks", "blocks")
     bind(scheduler, "_request_remaining_blocks", "request")
 
+    def bind_step(method):
+        fn = getattr(scheduler, method, None)
+        if fn is None:
+            return
+
+        @wraps(fn)
+        def step(*args, **kwargs):
+            # Include waiting requests and inflight prefill reservations.
+            # Bound this scan even if the waiting queue is arbitrarily long.
+            requests = getattr(scheduler, "requests", None)
+            if (not active and requests and len(requests) <= scheduler.max_num_running_reqs
+                    and getattr(scheduler, "connector", None) is None
+                    and all(getattr(req, "_oscar_native", False) for req in requests.values())):
+                with scope(True):
+                    return fn(*args, **kwargs)
+            return fn(*args, **kwargs)
+        _install_hook(scheduler, method, step)
+
+    # The connector reads global LCM geometry between scoped manager calls.
+    # Its reservation logic must keep the per-call behaviour.
+    if (getattr(scheduler, "connector", None) is None
+            and hasattr(scheduler, "max_num_running_reqs")):
+        bind_step("schedule")
+        bind_step("update_from_output")
+
 
 def log_worker_config(runner, provider):
     """Report the loaded worker code and effective settings even in all-OSCAR mode."""
     if getattr(runner, "tp_rank", 0) != 0:
         return
     enabled = getattr(provider, "mixed_length", False)
+    if enabled:
+        provider._mtp_row_reports = set()
     threshold = getattr(provider, "mixed_length_threshold", DEFAULT_THRESHOLD) if enabled else None
     print(f"[oscar] MIXED_CONFIG mixed_length={enabled} "
           f"threshold={threshold} mode={'mixed' if enabled else 'all_oscar'} "
           f"config={os.environ.get('OSCAR_TARGET_CONFIG', 'default')} module={__file__}", flush=True)
+
+
+class _StepRoutes:
+    """One immutable row-order snapshot shared by the target and its drafts.
+
+    The scheduler's order is not necessarily the final worker order. Resolve
+    after native compaction, and check the live IDs again on every reuse.
+    Never carry a snapshot across _update_states (IDs may be recycled).
+    """
+    __slots__ = ("ids", "selection")
+
+    def __init__(self):
+        self.ids = None
+        self.selection = None
+
+    def select(self, ids, routes):
+        order = tuple(ids)
+        if order != self.ids:
+            flags = tuple(map(routes.__getitem__, order))
+            mode = "oscar" if not any(flags) else "native" if all(flags) else "mixed"
+            self.selection = (mode, flags)
+            self.ids = order
+        return self.selection
+
+    def native_only(self, batch):
+        # Missing target metadata, a reordered batch or dummy steps must
+        # keep the full logical-slot protection in the MTP proposer.
+        return (self.selection is not None and self.selection[0] == "native"
+                and self.ids == tuple(batch.req_ids))
 
 
 def prepare_worker(runner, provider, output):
@@ -229,9 +325,13 @@ def prepare_worker(runner, provider, output):
     runner._needs_seq_lens_cpu_sync = (
         any(routes[req.req_id] for req in output.scheduled_new_reqs)
         or any(routes[rid] for rid in cached.req_ids))
-    runner._oscar_native_zero = set()
-    if output.new_block_ids_to_zero and runner._needs_seq_lens_cpu_sync:
-        native_ids = runner._oscar_native_zero
+    provider.mixed_step = runner._oscar_mixed_step = _StepRoutes()
+    # V1 MTP without offload normally has no physical zeroer. Avoid
+    # walking every group's page list solely to build an unused exclusion set.
+    runner._oscar_native_zero = ()
+    if (output.new_block_ids_to_zero and runner._needs_seq_lens_cpu_sync
+            and getattr(runner, "_oscar_zero_components", ())):
+        native_ids = runner._oscar_native_zero = set()
         for req in output.scheduled_new_reqs:
             if routes[req.req_id]:
                 for group in req.block_ids:
@@ -252,21 +352,29 @@ def prepare_worker(runner, provider, output):
 
 
 def install_table(table, batch, routes, geometry):
+    import numpy as np
+
     original = table.append_row
+    per_page = geometry.tokens // KERNEL
+    offsets = np.arange(per_page, dtype=np.int64)
 
     def append_row(block_ids, row_idx):
         if not block_ids:
             return
         if not routes[batch._req_ids[row_idx]]:
             return original(block_ids, row_idx)
-        ids = geometry.expand(block_ids)
         start = int(table.num_blocks_per_row[row_idx])
-        end = start + len(ids)
+        end = start + len(block_ids) * per_page
         # Final native page can extend past the last addressable model token.
         width = table.block_table.np.shape[1]
-        if start >= width or end - width >= geometry.tokens // KERNEL:
+        if start >= width or end - width >= per_page:
             raise ValueError("native FULL kernel table overflow")
-        table.block_table.np[row_idx, start:end] = ids[:width-start]
+        target = table.block_table.np[row_idx, start:end]
+        if len(block_ids) == 1:
+            # A growing decode sequence typically appends just one page.
+            np.add(offsets[:len(target)], int(block_ids[0]) * geometry.stride, out=target)
+        else:
+            target[:] = geometry.expand(block_ids)[:len(target)]
         table.num_blocks_per_row[row_idx] = min(width, end)
 
     table.append_row = append_row

@@ -6,8 +6,9 @@
 
 ## 探索分支
 
-在 `oscar-0.30.0-explore` 上，默认配方加 `--enable-oscar` 按首次输入长度分流。小于 16384 tokens 的请求走 BF16，等于或超过门限的请求走 OSCAR INT2。长短请求共享一个物理池，支持 MTP、前缀缓存和本仓库的卸载 connector。切换到此版要重新编译安装并重启所有 worker。
+在 `oscar-0.30.0-explore` 上，默认配方加 `--enable-oscar` 按首次输入长度分流。小于 16384 tokens 的请求走 BF16，等于或超过门限的请求走 OSCAR INT2。长短请求共享一个物理池，支持 MTP、前缀缓存和本仓库的卸载 connector。从其他分支切换到此版要重新编译安装并重启所有 worker。已经在 `f7b5d13` 做过可编辑安装时，本轮短请求优化只需拉取代码并重启所有 worker。
 
+- 默认配方支持纯短和混排批次的后续 eager MTP 草稿裁剪。服务日志中 `MTP_COMPACT route=native result=applied` 表示已在纯短批实际完成裁剪。详见[触发条件和实验对照](docs/MIXED_LENGTH.md#短请求的后两轮-mtp)。
 - 沿用上一版 explore 的全 OSCAR 行为，在 `--oscar-config` 中加入 `"mixed_length_threshold":null`。如果没有其他字段，可直接用 `--oscar-config '{"mixed_length_threshold":null}'`。
 - 自定义门限可用 `--oscar-config '{"mixed_length_threshold":32768}'`。已有配置时合并到原 JSON 中。
 - 目标 TP4、MTP3、64/256 窗口和 APC 配置下，启动日志的 `KV_LAYOUT` 在混合模式显示 `mixed_gdn`，在全 OSCAR 模式显示 `compact_gdn`。详见[混合路由与验证](docs/MIXED_LENGTH.md)、[纯 OSCAR 布局和内核](docs/OSCAR_030_EXPLORE.md)和[配对精度工具](docs/VERIFY_OSCAR_PATHS.md)。

@@ -171,6 +171,9 @@ def test_state_isolation_full_aliases_and_invalid_tags(native_groups, monkeypatc
             from oscar_ascend.integration.mixed_length import Geometry, native_segments
             assert (offset, stride) == (0, 393216)
             assert Geometry.from_spec(layer.spec) == Geometry(768, 6)
+            for tn, bn in zip(layer.native_kv, layer.native_bnsd_kv, strict=True):
+                assert bn.shape == (config.num_blocks * 6, 1, 128, 256)
+                assert tn.data_ptr() == bn.data_ptr() and tn.nbytes == bn.nbytes
             assert native_segments(layer, 0) == (
                 (layer.packed[0].data_ptr(), 393216),
                 (layer.window_key[0].data_ptr(), 393216))

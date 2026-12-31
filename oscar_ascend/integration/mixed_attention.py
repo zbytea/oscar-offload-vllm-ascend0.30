@@ -10,6 +10,7 @@ from itertools import accumulate
 import torch
 
 from .dummy_context import is_native_dummy_run
+from .mixed_length import _StepRoutes
 from .runtime_api import OscarReadinessError
 
 
@@ -19,9 +20,9 @@ def route(provider, common):
     ids = provider.mixed_batch.req_ids
     if len(ids) > common.num_reqs:
         raise OscarReadinessError("mixed FULL lost live request rows")
-    flags = tuple(provider.mixed_routes[rid] for rid in ids)
-    mode = "oscar" if not any(flags) else "native" if all(flags) else "mixed"
-    return mode, flags
+    step = getattr(provider, "mixed_step", None)
+    # Unbound callers have no worker lifetime to which a cache can be tied.
+    return (step or _StepRoutes()).select(ids, provider.mixed_routes)
 
 
 def _device(cpu, device):
@@ -199,15 +200,17 @@ def masked_decode(buffers, native, oscar, flags, *, unified=False):
 
 
 def dispatch(impl, state, layer, query, key, value, cache, metadata, output):
+    if getattr(metadata, "_oscar_pending_fia", None) is not None:
+        from .draft_discard import finish_native_draft_metadata
+        finish_native_draft_metadata(metadata)
     native = impl.native_impl
-    aliases = state.native_kv
-    if native.use_bnsd_kv_cache:
-        aliases = tuple(t.view(t.shape[0], impl.num_kv_heads, 128, impl.head_size) for t in aliases)
+    aliases = state.native_bnsd_kv if native.use_bnsd_kv_cache else state.native_kv
     if metadata.oscar_route == "native":
         return native.forward(layer, query, key, value, aliases, metadata, output=output)
     if hasattr(metadata, "oscar_parts"):
         short, short_ids, long, long_ids = metadata.oscar_parts
-        output[metadata.num_actual_tokens:].zero_()
+        if output.shape[0] > metadata.num_actual_tokens:
+            output[metadata.num_actual_tokens:].zero_()
         for backend, kv, part, ids in ((native, aliases, short, short_ids),
                                        (impl, cache, long, long_ids)):
             q, k, v = (_select(x, ids) for x in (query, key, value))

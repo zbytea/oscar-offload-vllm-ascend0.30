@@ -340,7 +340,7 @@ def test_connector_native_plans_and_restore_segments(connector_module, tp, priva
 def test_worker_pin_preemption_async_lengths_and_reuse():
     from oscar_ascend.integration.mixed_length import prepare_worker
     provider = NS(mixed_routes={})
-    runner = NS(input_batch=NS(block_table=NS(block_tables=[])))
+    runner = NS(input_batch=NS(block_table=NS(block_tables=[])), _oscar_zero_components=(object(),))
     output = NS(finished_req_ids=set(), scheduled_new_reqs=[
         NS(req_id="short", prompt_len=12, block_ids=([5], [7])),
         NS(req_id="long", prompt_len=32768, block_ids=([2], [9]))],

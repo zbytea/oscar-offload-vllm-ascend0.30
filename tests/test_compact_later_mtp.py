@@ -111,9 +111,13 @@ def _case(monkeypatch, *, mrope=True, negative_live=False):
         mlp=SimpleNamespace(gate_up_proj=linear,down_proj=linear)
         def __call__(self,positions,hidden_states,residual):
             meta=context.attn_metadata["mtp"]
-            seen.append((hidden_states.shape[0],positions.clone(),meta.num_input_tokens,meta.cv_shape_tokens,
-                         context.skip_compiled,context.num_tokens))
-            assert meta.num_input_tokens==hidden_states.shape[0]
+            if isinstance(meta, OscarMetadata):
+                assert meta.num_input_tokens==hidden_states.shape[0]
+                n, cv_shape = meta.num_input_tokens, meta.cv_shape_tokens
+            else:
+                assert meta.oscar_draft_rows <= hidden_states.shape[0]
+                n, cv_shape = meta.oscar_draft_inputs, None
+            seen.append((hidden_states.shape[0],positions.clone(),n,cv_shape,context.skip_compiled,context.num_tokens))
             return hidden_states*0.5,hidden_states
     class FC:
         quant_method=linear.quant_method
@@ -187,8 +191,36 @@ def test_unsupported_actual_model_or_native_runtime_fails_closed(monkeypatch,fai
     assert ctx.num_tokens==1024 and ctx.skip_compiled is False
 
 
+def _routed_metadata(monkeypatch, row, flags):
+    from test_first_draft_current_only import builder
+    from test_mixed_length import metadata
+    from oscar_ascend.integration.mixed_attention import compact as partition
+
+    # Exercise the actual mixed builder markers. Native FIA has already
+    # clipped its slot view to B and may still carry a padded block table.
+    build = builder(monkeypatch)
+    b = row.num_actual_tokens
+    ends = list(range(1, b + 1))
+    native, _ = metadata(monkeypatch, [1, 2, 3], draft=row.draft_index)
+    native = replace(native, num_actual_tokens=b, num_decodes=b, num_prefills=0,
+                     actual_seq_lengths_q=ends, max_query_len=1, seq_lens=row.seq_lens.clone(),
+                     seq_lens_cpu=row.seq_lens.clone(), seq_lens_gpu=row.seq_lens.clone(),
+                     seq_lens_list=row.seq_lens.tolist(), slot_mapping=row.slot_mapping[:b],
+                     block_tables=row.block_tables)
+    build._mixed = True
+    build._native = SimpleNamespace(build_for_drafting=lambda *_: native)
+    build._provider = SimpleNamespace(mixed_batch=SimpleNamespace(req_ids=list(range(b))),
+                                      mixed_routes=dict(enumerate(flags)))
+    result, routed = build._native_metadata(row, draft_index=row.draft_index)
+    assert result is native and routed == tuple(flags)
+    if native.oscar_route == "mixed":
+        partition(native, row, routed)
+    return native
+
+
 @pytest.mark.parametrize("mrope",[False,True])
-def test_native_merged_loop_consumes_only_b_rows_after_compact_return(monkeypatch,mrope):
+@pytest.mark.parametrize("flags", [None, (True, True), (True, False)])
+def test_native_merged_loop_consumes_only_b_rows_after_compact_return(monkeypatch,mrope,flags):
     model,ctx,values,public_call,seen=_case(monkeypatch,mrope=mrope)
     native=definitions(ASCEND + "spec_decode/llm_base_proposer.py",
         "compact_native_later_loop",{"_split_draft_outputs"},{"torch":torch,"get_forward_context":lambda:ctx,
@@ -202,12 +234,15 @@ def test_native_merged_loop_consumes_only_b_rows_after_compact_return(monkeypatc
     first=replace(ctx.attn_metadata["mtp"],query_start_loc=torch.tensor([0,4,1024]),
         seq_lens=torch.tensor([504,1020]),num_actual_tokens=1024,max_query_len=1020,max_seq_len=1020,draft_index=0)
     later=ctx.attn_metadata["mtp"]
+    steps = [later, replace(later,draft_index=2,seq_lens=later.seq_lens+1)]
+    if flags:
+        steps = [_routed_metadata(monkeypatch, row, flags) for row in steps]
     ctx.attn_metadata={"mtp":first}
     def execute(enabled):
         ctx.attn_metadata={"mtp":first};ctx.num_tokens=1024;ctx.skip_compiled=False
         class Caller:
             def __call__(self,**kwargs):
-                if enabled and ctx.attn_metadata["mtp"].draft_index>0:
+                if enabled and ctx.attn_metadata["mtp"] is not first:
                     return compact._compact_call(public_call,model,(),kwargs,None,ctx,FLAGS,(1,1,4))
                 # Execute the same native MTP forward for the baseline/first;
                 # this fixture does not pretend to execute a compiled graph.
@@ -231,7 +266,7 @@ def test_native_merged_loop_consumes_only_b_rows_after_compact_return(monkeypatc
         proposer._get_positions=MethodType(positions_native._get_positions,proposer)
         proposer._set_positions=MethodType(positions_native._set_positions,proposer)
         return native._run_merged_draft(proposer,1024,2,torch.tensor([3,1023]),values["positions"],None,
-            [{"mtp":first},{"mtp":later},{"mtp":replace(later,draft_index=2,seq_lens=later.seq_lens+1)}],1024,True)
+            [{"mtp":first},{"mtp":steps[0]},{"mtp":steps[1]}],1024,True)
     expected=execute(False);baseline=seen[:];seen.clear()
     actual=execute(True)
     assert torch.equal(actual,expected) and actual.shape==(2,3)
@@ -415,4 +450,91 @@ def test_public_short_policy_preserves_slot_failure_and_exception_restore(monkey
         raise RuntimeError('model failed')
     with pytest.raises(RuntimeError, match='model failed'):
         compact.compact_later_mtp_call(fail, model, (), values, provider)
+    assert vars(ctx) == before
+
+
+
+@pytest.mark.parametrize("flags", [(True,) * 32, (True, False) * 16, (False,) * 20 + (True,) * 12])
+@pytest.mark.parametrize("draft", [1, 2])
+def test_compact_routed_drafts_preserve_discard_and_partition_order(monkeypatch, flags, draft):
+    from oscar_ascend.integration.mixed_attention import dispatch
+    from test_mixed_length import Backend
+
+    model, ctx, values, _, _ = _small_public_case(monkeypatch, 128, 32)
+    values["inputs_embeds"] = torch.arange(128 * 4).view(128, 4)
+    slots = torch.full((128,), -1, dtype=torch.int64)
+    slots[:32] = torch.arange(32)
+    slots[2:5] = -1
+    row = replace(ctx.attn_metadata["mtp"], slot_mapping=slots, draft_index=draft)
+    native = _routed_metadata(monkeypatch, row, flags)
+    ctx.attn_metadata = {"mtp": native}
+    parts = getattr(native, "oscar_parts", None)
+    before = vars(ctx).copy()
+    provider = SimpleNamespace(config={"experimental_compact_all_later_mtp": True})
+    monkeypatch.setattr(compact, "_native_facts", lambda: (FLAGS, (1, 1, 4)))
+    monkeypatch.setattr(compact, "_tail_slot_guard", lambda *_: pytest.fail("FIA slots already clipped"))
+    impl = Backend(100)
+    impl.native_impl = Backend(10)
+    pending = native._oscar_pending_fia = object()
+
+    def original(model, **kwargs):
+        assert ctx.num_tokens == ctx.num_accept_tokens == 32 and ctx.skip_compiled
+        assert ctx.attn_metadata["mtp"] is native
+        assert native._oscar_pending_fia is pending and getattr(native, "oscar_parts", None) is parts
+        del native._oscar_pending_fia
+        for key, x in values.items():
+            assert torch.equal(kwargs[key], x[..., :32] if key == "positions" else x[:32])
+        q = kwargs["hidden_states"]
+        return dispatch(impl, SimpleNamespace(native_kv=()), None, q, q, q, (), native, torch.empty_like(q))
+
+    out = compact.compact_later_mtp_call(original, model, (), values, provider)
+    expected = values["hidden_states"][:32] + torch.tensor([10 if f else 100 for f in flags])[:, None]
+    assert torch.equal(out, expected)
+    assert impl.native_impl.writes == [i for i in range(32) if flags[i] and slots[i] >= 0]
+    assert impl.writes == [i for i in range(32) if not flags[i] and slots[i] >= 0]
+    assert vars(ctx) == before
+
+
+@pytest.mark.parametrize("kind", ["first", "mismatch", "slots", "draft_inputs", "padding",
+                                   "graph", "sp", "moe", "dp", "lora", "exception"])
+def test_native_draft_fallback_and_context_restore(monkeypatch, kind):
+    model, ctx, values, _, _ = _small_public_case(monkeypatch, 1024, 2)
+    native = _routed_metadata(monkeypatch, ctx.attn_metadata["mtp"], [True, True])
+    ctx.attn_metadata = {"mtp": native}
+    flags = dict(FLAGS)
+    if kind == "first":
+        native.oscar_draft_index = 0
+    elif kind == "mismatch":
+        ctx.num_accept_tokens = 1
+    elif kind == "slots":
+        native.slot_mapping = torch.zeros(1024, dtype=torch.long)
+    elif kind == "draft_inputs":
+        native.oscar_draft_inputs = 2
+    elif kind == "padding":
+        native.actual_seq_lengths_q.append(1024)
+    elif kind == "graph":
+        ctx.cudagraph_runtime_mode.name = "FULL"
+    elif kind == "sp":
+        flags["enable_sp"] = True
+    elif kind == "moe":
+        model.model.layers[0].use_attn_reduce_scatter_for_moe = True
+    elif kind == "dp":
+        model.vllm_config.parallel_config.data_parallel_size = 2
+    elif kind == "lora":
+        model.vllm_config.lora_config = object()
+    before = vars(ctx).copy()
+    monkeypatch.setattr(compact, "_native_facts", lambda: (flags, (1, 1, 4)))
+
+    def original(model, **kwargs):
+        if kind == "exception":
+            assert ctx.num_tokens == 2 and ctx.skip_compiled
+            raise RuntimeError("predictor failure")
+        assert kwargs["hidden_states"] is values["hidden_states"] and vars(ctx) == before
+        return kwargs["hidden_states"]
+
+    if kind == "exception":
+        with pytest.raises(RuntimeError, match="predictor failure"):
+            compact.compact_later_mtp_call(original, model, (), values, None)
+    else:
+        assert compact.compact_later_mtp_call(original, model, (), values, None).shape == (1024, 4)
     assert vars(ctx) == before

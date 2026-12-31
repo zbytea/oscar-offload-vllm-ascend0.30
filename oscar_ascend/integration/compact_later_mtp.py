@@ -1,6 +1,7 @@
-"""Archive #34/#36/#140/#142/#148/#155: unenabled later-MTP row experiment.
+"""Compact eager Qwen3.5 MTP after the first draft pass.
 
-Native proposer 1249-1332 updates/consumes only B leading rows in later steps.
+Ascend 0.30 llm_base_proposer.py:1663-1765 updates and consumes only B
+leading rows even when the first pass used N padded input positions.
 The public compile decorator honors forward_context.skip_compiled (509-513).
 Keep original N for CV splitting, preserve invalid tail-slot errors on stream,
 and restore the native context on every exit. No GDN or native-source edits.
@@ -126,21 +127,101 @@ def _tail_slot_guard(provider, slots, begin, end):
 
 
 def _tail_slot_errors(slots, begin, end):
-    """Native 1661 fills tail with -1; preserve violations before slicing."""
+    """Ascend 0.30 fills the tail with -1. Preserve violations before slicing."""
     import torch
     return (slots[begin:end] >= 0).to(torch.int32)
 
 
-def _compact_call(original, model, args, kwargs, provider, context, flags, groups):
+def _routed_later_rows(row, n, b):
+    """Verify that native FIA and its optional two partitions already use B.
+
+    AscendMetadataBuilder slices slots at num_actual_tokens. The mixed eager
+    splitter also selects only those B positions, whether the original route
+    order produced slices or gather indices. Thus cutting dense model inputs
+    leaves every slot, including negative discard slots, unchanged. There is
+    no N-row KV writer here and no tail status kernel is needed.
+    """
+    index = getattr(row, "oscar_draft_index", None)
+    if (type(index) is not int or index <= 0 or getattr(row, "oscar_draft_inputs", None) != n
+            or getattr(row, "oscar_draft_rows", None) != b or row.num_actual_tokens != b
+            or row.max_query_len != 1 or row.slot_mapping.shape != (b,)
+            or row.actual_seq_lengths_q != list(range(1, b + 1))
+            or hasattr(row, "oscar_compressed")):
+        return False
+    parts = getattr(row, "oscar_parts", None)
+    if row.oscar_route == "native":
+        return parts is None
+    if row.oscar_route != "mixed" or not isinstance(parts, tuple) or len(parts) != 4:
+        return False
+    short, _, long, _ = parts
+    return (isinstance(long, OscarMetadata) and long.is_draft and long.draft_index == index
+            and not long.dummy_origin and not long.capture_origin and long.max_query_len == 1
+            and 0 < short.num_actual_tokens < b and short.max_query_len == 1
+            and short.slot_mapping.shape == (short.num_actual_tokens,)
+            and long.num_reqs == long.num_input_tokens == long.num_actual_tokens == b - short.num_actual_tokens
+            and long.slot_mapping.shape == (long.num_actual_tokens,))
+
+
+def _report_rows(provider, row, n, b, reason=None):
+    # Installed only on TP0. Shape evidence uses host integers, never device
+    # reads. A skipped shape must not hide a later successful compaction.
+    seen = getattr(provider, "_mtp_row_reports", None)
+    if seen is None:
+        return
+    result = "applied" if reason is None else "kept_padded"
+    key = (row.oscar_route, result)
+    if key in seen:
+        return
+    seen.add(key)
+    suffix = "" if reason is None else f" reason={reason}"
+    print(f"[oscar] MTP_COMPACT route={row.oscar_route} result={result} "
+          f"draft_index={row.oscar_draft_index} input_rows={n} live_rows={b}{suffix}", flush=True)
+
+
+def _routed_call(original, model, args, kwargs, provider, context, row, flags, groups):
+    """The v0.30 V1 runner stores _EXTRA_CTX.num_{tokens,accept_tokens}
+    directly on ForwardContext. Preserve its original padded shape on exit.
+    """
+    import torch
+    ids, hidden, positions = (kwargs.get(key) for key in ("input_ids", "hidden_states", "positions"))
+    embeds = kwargs.get("inputs_embeds")
+    b = getattr(context, "num_accept_tokens", None)
+    n = getattr(context, "num_tokens", None)
+    if (not _eager_draft_context(context) or not _configured_compaction(n, b, provider)
+            or torch.compiler.is_compiling()):
+        return original(model, *args, **kwargs)
+    if (args or kwargs.keys() - {"input_ids", "positions", "hidden_states", "inputs_embeds"}
+            or ids is None or ids.shape != (n,) or hidden is None or hidden.ndim != 2 or hidden.shape[0] != n
+            or positions is None or positions.shape not in ((n,), (3, n))
+            or (embeds is not None and (embeds.ndim != 2 or embeds.shape[0] != n))
+            or not _routed_later_rows(row, n, b)):
+        _report_rows(provider, row, n, b, "input_or_metadata_shape")
+        return original(model, *args, **kwargs)
+    if flags is None:
+        flags, groups = _native_facts()
+    try:
+        _validate_model(model, context, flags, groups)
+    except OscarReadinessError as error:
+        # Preserve the padded path for SP, LoRA, MoE and other group layouts.
+        _report_rows(provider, row, n, b, str(error))
+        return original(model, *args, **kwargs)
+    # Keep the exact native descriptor, including deferred FIA rejection
+    # correction and both mixed children, for the attention consumer.
+    result = _call_with_rows(original, model, kwargs, context, context.attn_metadata, b)
+    _report_rows(provider, row, n, b)
+    return result
+
+
+def _compact_call(original, model, args, kwargs, provider, context, flags=None, groups=None):
     metadata = context.attn_metadata
     if (is_native_dummy_run() or getattr(context, "in_profile_run", False) or
             getattr(context, "capturing", False) or not isinstance(metadata, dict) or not metadata):
         return original(model, *args, **kwargs)
     rows = tuple(metadata.values())
     if any(hasattr(row, "oscar_route") for row in rows):
-        # Native and partitioned drafts retain the proposer's padded model
-        # inputs. The mixed FULL backend compacts its own token subsets.
-        return original(model, *args, **kwargs)
+        if len(rows) != 1 or not getattr(rows[0], "oscar_draft_index", None):
+            return original(model, *args, **kwargs)
+        return _routed_call(original, model, args, kwargs, provider, context, rows[0], flags, groups)
     if any(not isinstance(row, OscarMetadata) for row in rows):
         _fail("expected only OSCAR FULL metadata in the draft model")
     if any(row.dummy_origin or row.capture_origin or not row.is_draft or row.draft_index == 0 for row in rows):
@@ -152,6 +233,8 @@ def _compact_call(original, model, args, kwargs, provider, context, flags, group
         if ids is not None and not should_compact_rows(ids.shape[0], rows[0].num_actual_tokens):
             return original(model, *args, **kwargs)
         _fail("later compact execution requires the explicit eager draft context")
+    if flags is None:
+        flags, groups = _native_facts()
     try:
         _validate_model(model, context, flags, groups)
     except OscarReadinessError:
@@ -186,6 +269,12 @@ def _compact_call(original, model, args, kwargs, provider, context, flags, group
             seq_lens=row.seq_lens[:b], block_tables=row.block_tables[:b], cv_shape_tokens=n,
             current_only_plan=None, first_draft_current_only=False,
             window_map=slice_window_map(row, 0, b))
+    return _call_with_rows(original, model, kwargs, context, small, b)
+
+
+def _call_with_rows(original, model, kwargs, context, small, b):
+    ids, positions, hidden = (kwargs[name] for name in ("input_ids", "positions", "hidden_states"))
+    n = ids.shape[0]
     call = {**kwargs, "input_ids": ids[:b], "hidden_states": hidden[:b], "positions": positions[..., :b]}
     embeds = kwargs.get("inputs_embeds")
     if embeds is not None:
@@ -198,7 +287,7 @@ def _compact_call(original, model, args, kwargs, provider, context, flags, group
         result = original(model, **call)
         if result.ndim != 2 or result.shape != (b, hidden.shape[1]):
             _fail("dense Qwen3.5 MTP returned an unexpected hidden-state shape")
-        # Native later consumers are arange(B) and hidden[:B] (1299/1332).
+        # Native later consumers are arange(B) and hidden[:B] (1664/1756).
         # No re-expansion to N is required without SP/DP/graph gather paths.
         return result
     finally:
@@ -211,19 +300,12 @@ def compact_later_mtp_call(original, model, args, kwargs, provider):
     if not is_forward_context_available():
         return original(model, *args, **kwargs)
     context = get_forward_context()
-    # First/dummy calls do not need native communication-group initialization.
     metadata = getattr(context, "attn_metadata", None)
-    if (is_native_dummy_run() or getattr(context, "in_profile_run", False) or
-            getattr(context, "capturing", False) or not isinstance(metadata, dict) or not metadata or not all(
-            isinstance(row, OscarMetadata) and row.is_draft and row.draft_index > 0
-            and not row.dummy_origin and not row.capture_origin for row in metadata.values())):
+    if not isinstance(metadata, dict) or not metadata:
         return original(model, *args, **kwargs)
-    ids = kwargs.get("input_ids")
-    if ids is not None:
-        requests = next(iter(metadata.values())).num_actual_tokens
-        if not _configured_compaction(ids.shape[0], requests, provider):
-            return original(model, *args, **kwargs)
-        if not should_compact_rows(ids.shape[0], requests) and not _eager_draft_context(context):
-            return original(model, *args, **kwargs)
-    flags, groups = _native_facts()
-    return _compact_call(original, model, args, kwargs, provider, context, flags, groups)
+    row = next(iter(metadata.values()))
+    if not getattr(row, "oscar_draft_index", None) and not all(
+            isinstance(item, OscarMetadata) and item.is_draft and item.draft_index > 0
+            for item in metadata.values()):
+        return original(model, *args, **kwargs)
+    return _compact_call(original, model, args, kwargs, provider, context)

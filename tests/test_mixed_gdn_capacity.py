@@ -93,6 +93,10 @@ def test_regrouped_active_checkpoint_lifetime(monkeypatch, capsys, mixed, offloa
 @pytest.mark.parametrize("regrouped", [False, True])
 def test_10k_100_same_budget(monkeypatch, regrouped):
     """32 clients, two frames in flight, MTP3, no shared prefixes, 9661.5 mean input."""
+    replay_10k_100(monkeypatch, regrouped)
+
+
+def replay_10k_100(monkeypatch, regrouped, *, frames_out=None):
     rng = random.Random(120)
     lengths = []
     for _ in range(50):
@@ -112,6 +116,9 @@ def test_10k_100_same_budget(monkeypatch, regrouped):
             if all(r.is_finished() for r in requests):
                 break
             frame = h.scheduler.schedule()
+            if frames_out is not None:
+                frames_out.append((tuple(req.request_id for req in h.scheduler.running),
+                                   tuple(frame.num_scheduled_tokens.items())))
             running[len(h.scheduler.running)] += 1
             if frame.num_scheduled_tokens:
                 chunks = set()
