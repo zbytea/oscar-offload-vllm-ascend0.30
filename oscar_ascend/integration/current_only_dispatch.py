@@ -161,8 +161,6 @@ def dispatch_current_suffix(impl, layer, query, key, value, kv_cache, metadata,
         run_status_guard(ops,'current_only.final',
                          [("metadata",status.view(-1)),("rotate",workspace.rotate_status[:fresh] if official_math else empty),
                           ("merge",workspace.merge_status[:fresh].view(-1)),
-                          ("store",workspace.store_status[:fresh].view(-1))])
-        if official_math:
-            from .official_math import guard_final_output
-            guard_final_output(ops,state,fresh)
+                          ("store",workspace.store_status[:fresh].view(-1))],
+                         final_status=workspace.final_status[:fresh] if official_math else None)
     return output

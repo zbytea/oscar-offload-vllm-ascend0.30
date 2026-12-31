@@ -54,3 +54,34 @@ def test_draft_projection_elides_four_matmuls_without_changing_guards(monkeypatc
         assert addr == old_addr and torch.equal(new, old)
     assert torch.equal(expected, produced)
     assert guards == ["query", "result"] * 2
+
+
+@pytest.mark.parametrize("layout", ["dense", "alias", "strided"])
+def test_identity_query_keeps_validation_without_redundant_dense_copy(layout):
+    n, h, d = 4, 6, 256
+    def buf(heads):
+        return torch.full((n, heads, d), float('nan'), dtype=torch.bfloat16)
+
+    w = NS(query_input=buf(h), query_rot=buf(h), query_rot_bf16=buf(h),
+           key_rot_bf16=buf(1), value_rot_bf16=buf(1), geometry=NS(cube_cores=20),
+           rotate_status=torch.full((n, h), -1, dtype=torch.int32))
+    eye = torch.eye(d, dtype=torch.bfloat16)
+    state = NS(workspace=w, mtp_identity=True, rotation_k_bf16=eye, rotation_v_bf16=eye)
+    q = w.query_input if layout == 'alias' else buf(h + (layout == 'strided'))[:, :h]
+    q.fill_(0.125)
+    slots = torch.tensor([2, -1, 4, 5])
+
+    def validate(src, mapping, out, status, cores):
+        assert src.is_contiguous() and src.data_ptr() != out.data_ptr()
+        assert (src.data_ptr() == q.data_ptr()) == (layout == 'dense')
+        assert mapping is slots and cores == 20
+        out.copy_(src)
+        out[mapping < 0] = 0
+        status.zero_()
+
+    result, _, _ = rotate_inputs(NS(copy_validate_bf16_query_out=validate), state, q,
+                                 buf(1).zero_(), buf(1).zero_(), slots, current_only=True)
+    assert result.data_ptr() == w.query_input.data_ptr()
+    assert (result[slots < 0] == 0).all() and (result[slots >= 0] == 0.125).all()
+    assert (w.rotate_status == 0).all()
+    assert torch.isnan(w.query_rot_bf16).all().item() == (layout == 'dense')

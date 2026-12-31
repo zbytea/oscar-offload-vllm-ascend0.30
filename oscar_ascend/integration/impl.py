@@ -369,11 +369,8 @@ class OscarAttentionImpl(AttentionImpl):
             run_status_guard(ops, f"forward:{layer.layer_name}",
                              [("attention", statuses), ("rotate", workspace.rotate_status[:n]),
                               ("merge", workspace.merge_status[:n]), ("store", workspace.store_status[:n])],
-                             capture=attn_metadata.capture_origin or attn_metadata.dummy_origin)
-            if official_math:
-                from .official_math import guard_final_output
-                guard_final_output(ops,state,n,
-                    capture=attn_metadata.capture_origin or attn_metadata.dummy_origin)
+                             capture=attn_metadata.capture_origin or attn_metadata.dummy_origin,
+                             final_status=workspace.final_status[:n] if official_math else None)
         emit_once("attention_dispatched", key=(layer.layer_name, n, attn_metadata.max_query_len),
                   layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
                   max_query_len=attn_metadata.max_query_len,

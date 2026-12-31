@@ -1,9 +1,4 @@
-# 档案 #142/#157/#158：生产 Trap 不带故障族信息，两次真机故障（捕图 warmup、APC
-# 混合负载）都无法从转储判定哪个 status 族非零。本模块提供一个默认关闭的
-# 归因开关：OSCAR_GUARD_HOST_SYNC=1 时把同一个冻结 status_guard 内核按族
-# 单独启动并逐族 host 同步，使 trap 从具体族的调用行抛出。默认路径保持
-# 原来的单次融合启动，逐字节不改任何算子；这不是回退——任何非零 status
-# 仍然中止当前 step，只是把"哪个族"写进异常链。
+"""Asynchronous status checks with optional eager per-family diagnostics."""
 import os
 
 import torch
@@ -20,23 +15,53 @@ def guard_diag_enabled() -> bool:
     return _ENABLED
 
 
-def run_status_guard(ops, site: str, segments, *, capture: bool = False) -> None:
-    """Launch the frozen status trap, optionally with per-family attribution.
-
-    segments: exactly four (name, tensor) pairs in the native a,b,c,d launch
-    order. Default (or graph capture) path: one fused launch, identical to the
-    historical behavior. Diagnostic path launches that same frozen kernel for
-    each family/code predicate and synchronizes to attribute the trap. Codes
-    1..5 and their complement cover every nonzero int32 value on device. It
-    never reads status contents back to the host, even in diagnostic mode.
-    """
+def _record_guard(site, capture, segments):
     from .flight_recorder import record
     record("guard_submit", site=site, capture=capture,
            families=[dict(name=name, shape=list(tensor.shape), numel=tensor.numel())
                      for name, tensor in segments], device_completion=False)
-    if not guard_diag_enabled() or capture:
-        ops.status_guard(*[tensor for _, tensor in segments])
-        return
+
+
+def run_status_guard(ops, site: str, segments, *, capture: bool = False,
+                     final_status=None) -> None:
+    """Check four independent status buffers and optionally the V4 final inverse.
+
+    The fifth family shares the launch only at the post-store barrier where
+    all five producers have finished on this stream. Older extensions retain
+    both launches. Never retry a failed submission using the legacy guard.
+    """
+    (_, attention), (_, rotate), (_, merge), (_, store) = segments
+    diagnose = not capture and guard_diag_enabled()
+    recording = bool(os.environ.get("OSCAR_FLIGHT_LOG_DIR"))
+    if final_status is not None and not diagnose:
+        fused = getattr(ops, "status_guard_final", None)
+        if fused is not None:
+            if recording:
+                _record_guard(site, capture, (*segments, ("final_inverse", final_status)))
+            fused(attention, rotate, merge, store, final_status)
+            return
+
+    if recording:
+        _record_guard(site, capture, segments)
+    if diagnose:
+        _diagnose(ops, site, segments)
+    else:
+        ops.status_guard(attention, rotate, merge, store)
+    if final_status is not None:
+        # Retain #157's original diagnostic sites and error priority. A bad
+        # metadata row may also make the inverse non-finite.
+        empty = final_status[:0]
+        final = (("final_inverse", final_status), ("empty", empty),
+                 ("empty", empty), ("empty", empty))
+        if recording:
+            _record_guard("official.final_inverse", capture, final)
+        if diagnose:
+            _diagnose(ops, "official.final_inverse", final)
+        else:
+            ops.status_guard(final_status, empty, empty, empty)
+
+
+def _diagnose(ops, site, segments):
     # A captured target graph retains fused asynchronous guards. Its failure
     # can reach the next eager MTP guard unless earlier work is separated here.
     # Attribute only the following predicate checks to their family/code.

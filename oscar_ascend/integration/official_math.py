@@ -110,8 +110,19 @@ def rotate_inputs(ops, state, query, key, value, slots, *, current_only=False):
     qr = workspace.query_input[:n] if current_only else workspace.query_rot[:n]
     if qr.shape != query.shape:
         raise OscarReadinessError("official rotated query capacity differs")
-    _rotation_out(state, "rotation_k_bf16", query, qbuf[:n], torch)
-    ops.copy_validate_bf16_query_out(qbuf[:n], slots, qr, workspace.rotate_status[:n],
+    # On the identity draft a contiguous Q is already in the validation
+    # kernel's input format. Keep the usual output, status and slot masking.
+    # A strided projection or an input aliasing query_input needs the copy.
+    rotated = qbuf[:n]
+    if (getattr(state, "mtp_identity", False)
+            and getattr(getattr(state, "rotation_k_bf16", None), "ndim", None) == 2
+            and rotated.dtype == torch.bfloat16
+            and _disjoint_bf16_input(query, qr, torch)):
+        _matrix(state, "rotation_k_bf16", dim, torch)
+        rotated = query
+    else:
+        _rotation_out(state, "rotation_k_bf16", query, rotated, torch)
+    ops.copy_validate_bf16_query_out(rotated, slots, qr, workspace.rotate_status[:n],
                                      workspace.geometry.cube_cores)
     _rotation_out(state, "rotation_k_bf16", _center_key(state, key, torch), kbuf[:n], torch)
     _rotation_out(state, "rotation_v_bf16", value, vbuf[:n], torch)
@@ -187,9 +198,9 @@ def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
         inverse = workspace.query_rot_bf16[:n]
     elif inverse.dtype != torch.bfloat16 or not inverse.is_contiguous():
         raise OscarReadinessError("official inverse destination requires contiguous BF16")
-    if not _direct_inverse_input(rounded, inverse, torch):
+    if not _disjoint_bf16_input(rounded, inverse, torch):
         raise OscarReadinessError("official rounded inverse requires disjoint contiguous BF16 input")
-    if getattr(state, "mtp_identity", False) and _direct_inverse_input(rounded, output.view(n, h, dim), torch):
+    if getattr(state, "mtp_identity", False) and _disjoint_bf16_input(rounded, output.view(n, h, dim), torch):
         # The validation kernel can read the BF16 merge result directly.
         inverse = rounded
     else:
@@ -198,16 +209,16 @@ def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
                                   workspace.final_lse[:n], workspace.final_status[:n])
 
 
-def _direct_inverse_input(value, inverse, torch):
+def _disjoint_bf16_input(value, destination, torch):
+    # Dense address intervals use only metadata. Overlapping query or
+    # inverse views must continue through the dedicated scratch buffer.
     if (value.dtype != torch.bfloat16 or not value.is_contiguous()
-            or value.device != inverse.device or value.shape != inverse.shape):
+            or value.device != destination.device or value.shape != destination.shape
+            or not destination.is_contiguous()):
         return False
-    # Metadata-only interval check. Native current attention normally returns
-    # fresh storage, but a view overlapping the inverse arena must keep the
-    # original scratch copy. No tensor value read or synchronization is added.
-    start, end = value.data_ptr(), value.data_ptr() + value.numel() * value.element_size()
-    other, other_end = inverse.data_ptr(), inverse.data_ptr() + inverse.numel() * inverse.element_size()
-    return end <= other or other_end <= start
+    start, other = value.data_ptr(), destination.data_ptr()
+    return (start + value.numel() * value.element_size() <= other or
+            other + destination.numel() * destination.element_size() <= start)
 
 
 def finalize_output(ops, state, rotated_output, lse, output, *, copy_elision=False):
@@ -217,7 +228,7 @@ def finalize_output(ops, state, rotated_output, lse, output, *, copy_elision=Fal
     if workspace.final_status is None or workspace.query_rot_bf16.shape[0] < n:
         raise OscarReadinessError("official final inverse buffers were not budgeted")
     inverse = workspace.query_rot_bf16[:n]
-    if copy_elision and _direct_inverse_input(rotated_output, inverse, torch):
+    if copy_elision and _disjoint_bf16_input(rotated_output, inverse, torch):
         rounded = rotated_output
     else:
         # Q and all attention reads have finished. Reuse the current Q-copy
