@@ -3,6 +3,7 @@
 Only current query/KV tensors are transformed. The original-space BF16 exact
 windows remain separate; rotated Q and K/V stay BF16 through the reader ABI.
 """
+from .compact_gdn import packed_geometry
 from .runtime_api import OscarReadinessError
 from ..diagnostic_timer import phase as timer_phase
 
@@ -63,6 +64,6 @@ def store_aligned(ops, state, key, value, slots, positions, config):
         ops.store_aligned_int2_out(kbuf[:n], vbuf[:n], key, value, slots, positions,
             state.raw, state.window_key, state.window_value, state.window_tags,
             state.workspace.store_status[:n], state.spec.block_size, state.num_blocks,
-            state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
+            *packed_geometry(state),
             state.snapshots.sink_tokens, state.snapshots.ring_tokens,
             float(config.get("k_clip_ratio", 0.96)), float(config.get("v_clip_ratio", 0.92)))

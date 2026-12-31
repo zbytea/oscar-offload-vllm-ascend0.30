@@ -16,6 +16,7 @@ class SnapshotLayout:
     sink_tokens: int
     recent_tokens: int
     speculative_tokens: int
+    placement: object | None = None
 
     def __post_init__(self):
         for name in ("sink_tokens", "recent_tokens", "speculative_tokens"):
@@ -62,14 +63,22 @@ class SnapshotLayout:
     def base(self, num_blocks):
         if type(num_blocks) is not int or num_blocks <= 0:
             raise ValueError("num_blocks must be positive")
+        if self.page.compact_gdn:
+            if self.placement is None:
+                raise ValueError("compact snapshot needs the layer's quartet placement")
+            return self.placement.window_offset
         # Native GDN views are SoA: all conv pages, then all SSM pages,
         # then the unused native padding. Never use physical_page * P.
         return num_blocks * (self.page.conv_bytes + self.page.ssm_bytes)
 
     def interval(self, num_blocks, physical_page):
         self.page._check_page(num_blocks, physical_page)
-        start = self.base(num_blocks) + physical_page * self.page.native_padding_bytes
+        start = self.base(num_blocks) + physical_page * self.stride
         return start, start + self.required_bytes
+
+    @property
+    def stride(self):
+        return self.placement.window_stride if self.placement is not None else self.page.native_padding_bytes
 
     def row_for_position(self, position):
         """Debug/address algebra; production mapping is performed on device."""
@@ -84,10 +93,13 @@ class SnapshotLayout:
         import torch
         if raw.ndim != 1 or raw.stride() != (1,) or raw.element_size() != 1:
             raise ValueError("snapshot storage must be contiguous flat bytes")
-        if raw.numel() != num_blocks * self.page.page_size_bytes:
+        size = (self.placement.packed_stride + self.stride
+                if self.placement is not None else self.page.page_size_bytes)
+        if (raw.numel() != num_blocks * size or self.interval(num_blocks, num_blocks - 1)[1] > raw.numel()
+                or self.page.compact_gdn != (self.placement is not None)):
             raise ValueError("snapshot allocation does not match the native pool")
         slot = self.page.slot_layout
-        padding = self.page.native_padding_bytes
+        padding = self.stride
         base = raw.storage_offset() + self.base(num_blocks)
         half = raw.view(torch.bfloat16)
         keys = half.as_strided(

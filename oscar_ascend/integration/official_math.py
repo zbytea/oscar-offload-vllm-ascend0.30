@@ -4,6 +4,7 @@ V4 keeps all sources in the same BF16 rotated frame, normalized partials in
 FP32, and applies Rv.T once after their merge. Only pre-profile current-step
 buffers are used; no history materialization or implicit CPU path exists.
 """
+from .compact_gdn import packed_geometry
 from .aligned_math import _matrix
 from .runtime_api import OscarReadinessError
 
@@ -21,6 +22,13 @@ def _rotation_out(state, name, value, target, torch, *, inverse=False):
     matrix = getattr(state, name, None)
     if matrix is not None and matrix.ndim == 2:
         matrix = _matrix(state, name, dim, torch)
+        # Only the uncalibrated draft uses the constant I from _prepare_rotations.
+        # A dense copy preserves graph addresses and also handles strided QKV.
+        if getattr(state, "mtp_identity", False):
+            if value.dtype != torch.bfloat16 or target.dtype != torch.bfloat16:
+                raise OscarReadinessError("MTP identity requires BF16 inputs and outputs")
+            target.copy_(value)
+            return
         torch.matmul(value, matrix.T if inverse else matrix, out=target)
         return
     heads = state.workspace.geometry.kv_heads
@@ -80,6 +88,8 @@ def _center_key(state, key, torch):
     if (mean.dtype != torch.bfloat16 or tuple(mean.shape) != shape
             or mean.device != key.device or not mean.is_contiguous()):
         raise OscarReadinessError("perhead-center requires a contiguous BF16 mean per local KV head; a [D] mean requires one local KV head")
+    if getattr(state, "mtp_identity", False):
+        return key  # _prepare_rotations binds a zero vector for the draft
     buffer = getattr(state.workspace, "centered_key_bf16", None)
     if buffer is None or buffer.shape[0] < n or tuple(buffer.shape[1:]) != (heads, dim):
         raise OscarReadinessError("centered current-key scratch must be reserved before KV profiling")
@@ -156,7 +166,7 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
     getattr(ops, writer_selection(config))(kr, vr, kr, vr, slots, positions,
         state.raw, state.window_key, state.window_value, state.window_tags,
         state.workspace.store_status[:n], state.spec.block_size, state.num_blocks,
-        state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
+        *packed_geometry(state),
         state.snapshots.sink_tokens, state.snapshots.ring_tokens,
         k_clip, float(config.get("v_clip_ratio", .92)), *extra)
 
@@ -179,7 +189,11 @@ def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
         raise OscarReadinessError("official inverse destination requires contiguous BF16")
     if not _direct_inverse_input(rounded, inverse, torch):
         raise OscarReadinessError("official rounded inverse requires disjoint contiguous BF16 input")
-    _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)
+    if getattr(state, "mtp_identity", False) and _direct_inverse_input(rounded, output.view(n, h, dim), torch):
+        # The validation kernel can read the BF16 merge result directly.
+        inverse = rounded
+    else:
+        _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)
     ops.copy_validate_current_out(inverse, lse.view(n, h, 1), output.view(n, h, dim),
                                   workspace.final_lse[:n], workspace.final_status[:n])
 

@@ -14,7 +14,16 @@ def init_release_zero_meta(runner, original, layers):
     """
     components = []
     blocks = runner.kv_cache_config.num_blocks
+    compact = getattr(runner, "_oscar_compact_gdn", False)
+    if compact:
+        from .compact_gdn import INVALID_TAG
+        components.extend((row, 0) for row in runner._oscar_physical_copy_segments)
     for name, state in layers.items():
+        if compact:
+            if state.compact is None or state.window_tags.shape[0] != blocks:
+                raise OscarReadinessError(f"{name}: invalid compact zeroing view")
+            components.append((state.window_tags, INVALID_TAG))
+            continue
         for tensor, fill in ((state.packed, 0), (state.window_key, 0),
                              (state.window_value, 0), (state.window_tags, -1)):
             if tensor.shape[0] != blocks:
@@ -182,10 +191,16 @@ def allocate_release_cache(runner, config, provider=None):
             return allocate_aligned_bytes(torch, size, runner.device)
         return torch.zeros(size, dtype=torch.int8, device=runner.device)
 
-    raw = shared_cache_views(config, specs, allocate)
-    layout = full[0].layout
-    runner._oscar_physical_copy_segments = physical_copy_segments(
-        raw, config.num_blocks, getattr(layout, "native", layout))
+    runner._oscar_local_state_event = None
+    runner._oscar_compact_gdn = full[0].compact_gdn
+    if runner._oscar_compact_gdn:
+        from .compact_gdn import allocate_views
+        raw, runner._oscar_physical_copy_segments = allocate_views(config, specs, allocate)
+    else:
+        raw = shared_cache_views(config, specs, allocate)
+        layout = full[0].layout
+        runner._oscar_physical_copy_segments = physical_copy_segments(
+            raw, config.num_blocks, getattr(layout, "native", layout))
     runner.hybrid_with_attn_and_mamba = True
     if transfer is not None:
         provider._offload_runner = runner
@@ -194,6 +209,9 @@ def allocate_release_cache(runner, config, provider=None):
 
 def reshape_release_states(runner, native_reshape, config, raw, *args, **kwargs):
     """Select native contiguous GDN state views within the provider's GDN-only callback."""
+    if getattr(runner, "_oscar_compact_gdn", False):
+        from .compact_gdn import state_views
+        return state_views(config, raw)
     hybrid = runner.hybrid_with_attn_and_mamba
     runner.hybrid_with_attn_and_mamba = False
     try:

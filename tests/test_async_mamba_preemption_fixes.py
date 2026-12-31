@@ -387,6 +387,26 @@ class AsyncMambaPreemptionFixTests(unittest.TestCase):
         plugin.unregister()
         clear_runtime()
 
+    def test_local_compact_reuses_native_event_only_after_record(self):
+        dev = _FakeDeviceRuntime()
+        mod = _make_runner_module(dev)
+        with patch.dict(sys.modules, {"torch": dev.make_torch_module(), mod.__name__: mod}), \
+                patch.dict(os.environ, {"OSCAR_ENABLED": "1"}):
+            install_runtime(_Provider())
+            plugin.register()
+            runner = mod.NPUModelRunner(offload=False)
+            runner._oscar_compact_gdn = True
+            runner._update_states(_sched_out({}))
+            runner.sample_tokens(_sched_out({}))
+            self.assertIs(runner._oscar_local_state_event, runner.num_accepted_tokens_event)
+            self.assertFalse(hasattr(runner, "_oscar_postprocess_done_event"))
+            runner._update_states(_sched_out({}))
+            self.assertIsNone(runner._oscar_local_state_event)
+            runner.commit_block_table_on_default(20)
+            dev.default_stream.drain_all()
+            self.assertEqual(runner.postprocess_observed_blocks, [10])
+            self.assertEqual(runner.mamba_pages[20], "live20")
+
     def test_stream_fence_prevents_block_table_race_with_negative_control(self):
         # Negative control: WITHOUT OSCAR hooks, default_stream commits new
         # block_table_gpu[0]=20 BEFORE global_stream's postprocess_mamba runs,

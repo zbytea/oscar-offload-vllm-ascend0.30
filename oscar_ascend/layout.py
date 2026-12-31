@@ -103,6 +103,7 @@ class HybridPageLayout:
     kernel_block_size: int = 128
     native_page_size_bytes: int | None = None
     native_mamba_cache_mode: str = "align"
+    compact_gdn: bool = False
 
     def __post_init__(self) -> None:
         for name in ("conv_bytes", "ssm_bytes", "native_mamba_block_size", "kernel_block_size"):
@@ -141,6 +142,8 @@ class HybridPageLayout:
 
     @property
     def native_padding_bytes(self) -> int:
+        if self.compact_gdn:
+            return self.native_page_size_bytes - self.payload_bytes
         return self.native_page_size_bytes - self.conv_bytes - self.ssm_bytes
 
     @property
@@ -166,11 +169,15 @@ class HybridPageLayout:
 
     def ssm_interval(self, num_blocks: int, physical_block: int) -> tuple[int, int]:
         self._check_page(num_blocks, physical_block)
+        if self.compact_gdn:
+            raise ValueError("compact GDN needs the layer's quartet placement")
         start = num_blocks * self.conv_bytes + physical_block * self.ssm_bytes
         return start, start + self.ssm_bytes
 
     def conv_interval(self, num_blocks: int, physical_block: int) -> tuple[int, int]:
         self._check_page(num_blocks, physical_block)
+        if self.compact_gdn:
+            raise ValueError("compact GDN needs the layer's quartet placement")
         start = physical_block * self.conv_bytes
         return start, start + self.conv_bytes
 

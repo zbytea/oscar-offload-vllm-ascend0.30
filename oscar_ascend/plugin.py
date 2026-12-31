@@ -172,6 +172,11 @@ def _patch_runner(module: ModuleType) -> None:
                     worker_step_completed(runner, output_token_ids, scheduler_output)
                 from .integration.async_state_fence import record_postprocess_done_event
                 record_postprocess_done_event(runner)
+            elif (getattr(runner, "_oscar_compact_gdn", False)
+                  and runner.speculative_config and runner.model_config.is_hybrid):
+                # The native method has just recorded this on global_stream.
+                # Keep it until the next input preparation, not across steps.
+                runner._oscar_local_state_event = runner.num_accepted_tokens_event
             return result
         return wrapped
 
@@ -274,12 +279,24 @@ def _patch_runner(module: ModuleType) -> None:
             return result
         return wrapped
 
+    def wait_local_state(runner):
+        event = getattr(runner, "_oscar_local_state_event", None)
+        if event is not None:
+            if runner.use_async_scheduling:
+                import torch
+                torch.npu.current_stream().wait_event(event)
+            else:
+                # Synchronous scheduling reorders the D2H destination on CPU.
+                event.synchronize()
+            runner._oscar_local_state_event = None
+
     def prepared(original):
         @contextmanager
         def wrapped(runner, *args, **kwargs):
             provider = require_runtime()
             enabled = getattr(provider, "request_windows_enabled", False)
             with original(runner, *args, **kwargs):
+                wait_local_state(runner)
                 if enabled:
                     provider.begin_request_window_input_prep(runner)
                 try:
@@ -300,6 +317,9 @@ def _patch_runner(module: ModuleType) -> None:
                 )
                 wait_postprocess_done_on_current_stream(runner)
                 note_unscheduled_before_update_states(runner, scheduler_output)
+            else:
+                # Also cover updates that bypass synchronize_input_prep.
+                wait_local_state(runner)
             if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
                 from .integration.cache_release import prepare_cache_block_copies
                 scheduler_output = prepare_cache_block_copies(runner, scheduler_output)
@@ -428,6 +448,13 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                 _patch_prefix_checkpoint_coordinator(type(coordinator))
                 coordinator._oscar_prefix_checkpoint_leases = PrefixCheckpointLeases(coordinator, policy)
                 _prefix_checkpoint_leases.add(coordinator._oscar_prefix_checkpoint_leases)
+                for manager in getattr(coordinator, "single_type_managers", ()):
+                    spec = getattr(manager, "kv_cache_spec", None)
+                    if getattr(spec, "compact_gdn", False):
+                        print("[oscar] KV_LAYOUT layout=compact_gdn full_layers=17 gdn_groups=2x24 "
+                              f"page_bytes={spec.page_size_bytes} full_tokens={spec.block_size} "
+                              f"pool_blocks={len(coordinator.block_pool.blocks)}", flush=True)
+                        break
                 print("[oscar] PREFIX_CHECKPOINT_FIX "
                       f"joint_tokens={policy.alignment_tokens} "
                       f"gdn_tokens={policy.state_block_tokens} "
@@ -915,7 +942,20 @@ def _patch_compiler_cache(module):
     _patch(module.AscendCompiler, "load", checked_load)
 
 
+def _patch_cache_planning(module):
+    def plan(original):
+        def wrapped(*args, **kwargs):
+            # v0.30 computes the minimum rank budget and tensor placements
+            # before splitting the scheduler and worker copies of the plan.
+            from .integration.compact_gdn import regroup
+            return regroup(original(*args, **kwargs))
+        return wrapped
+
+    _patch(module, "get_kv_cache_configs", plan)
+
+
 _callbacks = {
+    "vllm.v1.engine.core": _patch_cache_planning,
     "vllm_ascend.compilation.compiler_interface": _patch_compiler_cache,
     "vllm_ascend.platform": _patch_platform,
     "vllm_ascend.worker.model_runner_v1": _patch_runner,

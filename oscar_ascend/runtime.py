@@ -325,6 +325,8 @@ class LayerState:
     key_mean_bf16: Any = None
     key_clip_ratio: float | None = None
     attention_counters: Any = None
+    compact: Any = None
+    mtp_identity: bool = False
 
 
 @dataclass(frozen=True)
@@ -771,6 +773,12 @@ class AscendRuntimeProvider:
             converted = transform_native_specs(native_specs, request_windows=True)
         else:
             converted = transform_native_specs(native_specs, metadata_bytes=4 if self.config.get("experimental_aligned_math",False) else 2)
+        if (self.config.get("experimental_official_math", False)
+                and getattr(runner, "vllm_config", None) is not None
+                and (self.config["sink_tokens"], self.config["recent_tokens"],
+                     self.config.get("speculative_config", {}).get("num_speculative_tokens")) == (64, 256, 3)):
+            from .integration.specs import compact_gdn_specs
+            converted = compact_gdn_specs(converted, runner.vllm_config)
         # Validate precise snapshot geometry before the scheduler budgets its
         # pool. A page advertised as compressed must also preserve its window.
         from .integration.specs import OscarFullAttentionSpec
@@ -795,12 +803,12 @@ class AscendRuntimeProvider:
             bind_sample_layer(target_names, runner.device)
         return converted
 
-    def _snapshot_layout(self, spec):
+    def _snapshot_layout(self, spec, placement=None):
         if spec.head_size != spec.head_size_v:
             raise OscarReadinessError("target CV FULL spec requires equal K/V head dimensions")
         return SnapshotLayout(
             spec.layout, int(self.config["sink_tokens"]), int(self.config["recent_tokens"]),
-            int(self.config.get("speculative_config", {}).get("num_speculative_tokens", 0)))
+            int(self.config.get("speculative_config", {}).get("num_speculative_tokens", 0)), placement)
 
     def allocate_kv_cache_tensors(self, runner, config, native_allocate):
         """Allocate each native shared tensor exactly once as raw bytes."""
@@ -926,9 +934,9 @@ class AscendRuntimeProvider:
         from .integration.specs import OscarFullAttentionSpec, packed_view
         specs = runner._get_layer_kv_cache_specs(config)
         full = {name: spec for name, spec in specs.items() if isinstance(spec, OscarFullAttentionSpec)}
-        # Reuse the exact native GDN reshape on its original objects and bytes.
-        # The native skip set is an existing initializer seam, restored even
-        # if reshape raises. No GDN dimensions or dtype are reconstructed here.
+        from .integration.compact_gdn import INVALID_TAG, placements
+        locations = placements(config) if any(spec.compact_gdn for spec in full.values()) else {}
+        # The release adapter handles GDN-only views with the planner's shapes/dtypes.
         previous = runner.runner_only_attn_layers
         runner.runner_only_attn_layers = set(previous) | set(full)
         try:
@@ -944,7 +952,8 @@ class AscendRuntimeProvider:
             allocation = raw[name]
             if not torch.is_tensor(allocation) or allocation.numel() % spec.page_size_bytes:
                 raise OscarReadinessError(f"invalid native raw allocation for {name}")
-            blocks = allocation.numel() // spec.page_size_bytes
+            placement = locations.get(name)
+            blocks = config.num_blocks if placement else allocation.numel() // spec.page_size_bytes
             if blocks < config.num_blocks:
                 raise OscarReadinessError("worker physical blocks are fewer than scheduler blocks")
             byte_raw = allocation.view(torch.uint8)
@@ -962,10 +971,10 @@ class AscendRuntimeProvider:
                 window_map = self._request_window_binding.device_map
                 window_status = sidecar.status
             else:
-                packed = packed_view(byte_raw, blocks, spec.layout)
-                snapshots = self._snapshot_layout(spec)
+                packed = packed_view(byte_raw, blocks, spec.layout, placement)
+                snapshots = self._snapshot_layout(spec, placement)
                 wk, wv, tags = snapshots.views(byte_raw, blocks)
-                tags.fill_(-1)
+                tags.fill_(INVALID_TAG if placement else -1)
                 window_map = window_status = None
             workspace = self.ensure_workspace(heads, spec.num_kv_heads, spec.head_size, runner.device)
             if workspace.geometry.tokens < token_capacity:
@@ -987,7 +996,9 @@ class AscendRuntimeProvider:
                                           self.bf16_key_means[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]
                                           if self.config.get("experimental_official_math",False) else None,
                                           getattr(rotation, "key_clip_ratio", None),
-                                          self._attention_counters(name))
+                                          self._attention_counters(name), placement,
+                                          bool(self.config.get("experimental_official_math", False)
+                                               and canonical_rotation_name(name) is None))
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,
@@ -996,7 +1007,7 @@ class AscendRuntimeProvider:
                       snapshot_bytes_per_page=0 if self._request_windows else snapshots.required_bytes,
                       request_window_sidecar_bytes=snapshots.required_bytes if self._request_windows else 0,
                       scratch_bytes=workspace.geometry.total_bytes,
-                      raw_storage_ptr=byte_raw.data_ptr(), gdn_reshape="native")
+                      raw_storage_ptr=byte_raw.data_ptr(), gdn_reshape="compact" if placement else "native")
         return views
 
     @staticmethod

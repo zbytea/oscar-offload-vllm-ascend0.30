@@ -14,6 +14,7 @@ PR oscar_attn.py:486-577: current-chunk K/V are exact; cached history is INT2.
 Native acl_graph.py:270 and attention_v1.py:454: graph-update interface.
 Native attention_cp.py:1017-1032: exact current TND FIA yields output plus LSE.
 """
+from .compact_gdn import packed_geometry
 import os
 import torch
 from vllm.v1.attention.backend import AttentionImpl
@@ -308,7 +309,7 @@ class OscarAttentionImpl(AttentionImpl):
                 state.window_key, state.window_value, state.window_tags, *request_args, tasks,
                 partial, partial_lse, statuses, workspace.cv, *cv_extra,
                 state.spec.block_size, state.num_blocks,
-                state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
+                *packed_geometry(state),
                 state.snapshots.sink_tokens, state.snapshots.recent_tokens,
                 state.snapshots.speculative_tokens, source_splits, self.scale, *mode_args, g.cube_cores,
                 *request_attrs, *((cluster_optimization_mask(self.provider.config),)

@@ -266,13 +266,26 @@ def export_layer_cache(layer_name: str, native_cache: Any, *, state: Any | None 
         raw = state.raw
         layout = spec.layout
         offset = raw.storage_offset() * raw.element_size()
-        snapshot_base = offset + state.snapshots.base(state.num_blocks)
-        starts = (offset + state.num_blocks * layout.conv_bytes, snapshot_base,
+        compact = getattr(state, "compact", None)
+        if bool(getattr(spec, "compact_gdn", False)) != (compact is not None):
+            raise ValueError(f"{layer_name}: physical FULL layout differs from the registered spec")
+        if compact is None:
+            packed_base = offset + state.num_blocks * layout.conv_bytes
+            snapshot_base = offset + state.snapshots.base(state.num_blocks)
+            strides = (layout.ssm_bytes,) + (layout.native_padding_bytes,) * 3
+        else:
+            # Several FULL layers can share one aligned owner. Its packed
+            # and window regions advance independently from the raw slice.
+            packed_base = offset + compact.packed_offset
+            snapshot_base = offset + compact.window_offset
+            strides = (compact.packed_stride,) + (compact.window_stride,) * 3
+        starts = (packed_base, snapshot_base,
                   snapshot_base + state.snapshots.key_bytes,
                   snapshot_base + state.snapshots.key_bytes + state.snapshots.value_bytes)
-        strides = (layout.ssm_bytes,) + (layout.native_padding_bytes,) * 3
+        raw_end = offset + raw.numel() * raw.element_size()
         for component, start, stride in zip(components, starts, strides):
             if (component.storage_ptr != raw.untyped_storage().data_ptr()
+                    or start < offset or start + (state.num_blocks - 1) * stride + component.page_bytes > raw_end
                     or component.storage_offset != start or component.page_stride_bytes != stride):
                 raise ValueError(f"{layer_name}/{component.name}: physical snapshot byte layout differs")
     return LayerCacheExport(layer_name, family, block, components, native_cache, metadata)

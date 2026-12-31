@@ -33,6 +33,7 @@ class OscarFullAttentionSpec(FullAttentionSpec):
     metadata_block_view: bool = False
     request_window_storage: bool = False
     metadata_bytes: int = 2
+    compact_gdn: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -56,7 +57,7 @@ class OscarFullAttentionSpec(FullAttentionSpec):
         native = HybridPageLayout(
             SlotLayout(self.head_size, self.head_size_v, self.num_kv_heads, self.metadata_bytes),
             self.conv_bytes, self.ssm_bytes, self.native_mamba_block_size, self.kernel_block_size,
-            self.native_page_size_bytes, self.native_mamba_cache_mode)
+            self.native_page_size_bytes, self.native_mamba_cache_mode, self.compact_gdn)
         return DualRegionPageLayout(native) if self.request_window_storage else native
 
     @property
@@ -107,6 +108,48 @@ def register_oscar_spec() -> None:
         kvcache_spec_cls=OscarFullAttentionSpec,
         manager_class=FullAttentionManager,
         uniform_type_base_spec=OscarFullAttentionSpec)
+
+
+def compact_gdn_specs(specs, config):
+    """Budget four FULL lanes per six GDN states before vLLM computes the shared block count.
+
+    The OSCAR store exports per-layer views, so its wire format is independent
+    of local group membership. Other connectors retain the native layout.
+    """
+    import torch
+    from .compact_gdn import PAGE
+
+    parallel = config.parallel_config
+    if (parallel.tensor_parallel_size != 4 or parallel.pipeline_parallel_size != 1
+            or not config.cache_config.enable_prefix_caching):
+        return specs
+    if config.kv_transfer_config is not None:
+        from ..offload.config import validate_transfer_config
+        try:
+            validate_transfer_config(config.kv_transfer_config)
+        except ValueError:
+            # Allocation still validates the complete launch contract.
+            return specs
+    full = [s for s in specs.values() if isinstance(s, OscarFullAttentionSpec)]
+    states = [s for s in specs.values() if isinstance(s, MambaSpec)]
+    if (len(specs) != 65 or len(full) != 17 or len(states) != 48
+            or any(s != full[0] for s in full) or any(s != states[0] for s in states)):
+        return specs
+    kv, gdn = full[0], states[0]
+    if (kv.metadata_bytes != 4 or kv.dtype != torch.bfloat16
+            or tuple(gdn.dtypes) != (torch.bfloat16, torch.bfloat16)
+            or tuple(map(tuple, gdn.shapes)) != ((6, 2560), (12, 128, 128))
+            or kv.request_window_storage or kv.num_kv_heads != 1 or kv.head_size != 256
+            or kv.block_size != 2304 or gdn.block_size != 768 or gdn.mamba_cache_mode != "align"
+            or gdn.num_speculative_blocks != 3 or gdn.num_prefill_checkpoint_blocks
+            or kv.conv_bytes != 30720 or kv.ssm_bytes != 393216
+            or kv.layout.native_padding_bytes != kv.ssm_bytes):
+        return specs
+    return {
+        name: (replace(spec, native_page_size_bytes=PAGE, page_size_padded=PAGE, compact_gdn=True)
+               if isinstance(spec, OscarFullAttentionSpec) else replace(spec, page_size_padded=PAGE))
+        for name, spec in specs.items()
+    }
 
 
 def transform_native_specs(native_specs: dict, *, request_windows: bool = False, metadata_bytes: int = 2) -> dict:
@@ -160,10 +203,20 @@ def transform_native_specs(native_specs: dict, *, request_windows: bool = False,
     return converted
 
 
-def packed_view(raw, num_blocks: int, layout: HybridPageLayout | DualRegionPageLayout):
+def packed_view(raw, num_blocks: int, layout: HybridPageLayout | DualRegionPageLayout, placement=None):
     """Create a byte view without allocation, copying, or changing GDN views."""
     if raw.element_size() != 1 or raw.ndim != 1 or raw.stride() != (1,):
         raise ValueError("OSCAR raw shared tensor must be a contiguous rank-one byte tensor")
+    if getattr(layout, "compact_gdn", False):
+        if placement is None or raw.numel() != num_blocks * (placement.packed_stride + placement.window_stride):
+            raise ValueError("compact packed storage needs a matching quartet placement")
+        slot = layout.slot_layout
+        if placement.packed_offset < 0 or placement.packed_offset + layout.payload_bytes > placement.packed_stride:
+            raise ValueError("packed layer exceeds its quartet row")
+        return raw.as_strided(
+            (num_blocks, layout.block_size, slot.num_kv_heads, slot.slot_bytes),
+            (placement.packed_stride, slot.token_bytes, slot.slot_bytes, 1),
+            raw.storage_offset() + placement.packed_offset)
     if raw.numel() != num_blocks * layout.page_size_bytes:
         raise ValueError("OSCAR raw tensor size does not match the shared page budget")
     if isinstance(layout, DualRegionPageLayout):
