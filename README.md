@@ -6,7 +6,11 @@
 
 ## 探索分支
 
-`oscar-0.30.0-explore` 在纯 OSCAR 上优化 TP4 缓存布局、MTP 与前缀恢复。使用下方默认的 64/256 窗口和 MTP3 时，目标机型自动选择紧凑布局。启动时核对 `[oscar] KV_LAYOUT layout=compact_gdn`。本分支更新了 AscendC 读取器，切换后请重新编译安装并重启服务。详见 [布局、容量模型与验证步骤](docs/OSCAR_030_EXPLORE.md)、[Attention 内核对照](docs/OSCAR_030_EXPLORE.md#attention-内核对照) 和 [配对精度工具](docs/VERIFY_OSCAR_PATHS.md)。
+在 `oscar-0.30.0-explore` 上，默认配方加 `--enable-oscar` 按首次输入长度分流。小于 16384 tokens 的请求走 BF16，等于或超过门限的请求走 OSCAR INT2。长短请求共享一个物理池，支持 MTP、前缀缓存和本仓库的卸载 connector。切换到此版要重新编译安装并重启所有 worker。
+
+- 沿用上一版 explore 的全 OSCAR 行为，在 `--oscar-config` 中加入 `"mixed_length_threshold":null`。如果没有其他字段，可直接用 `--oscar-config '{"mixed_length_threshold":null}'`。
+- 自定义门限可用 `--oscar-config '{"mixed_length_threshold":32768}'`。已有配置时合并到原 JSON 中。
+- 目标 TP4、MTP3、64/256 窗口和 APC 配置下，启动日志的 `KV_LAYOUT` 在混合模式显示 `mixed_gdn`，在全 OSCAR 模式显示 `compact_gdn`。详见[混合路由与验证](docs/MIXED_LENGTH.md)、[纯 OSCAR 布局和内核](docs/OSCAR_030_EXPLORE.md)和[配对精度工具](docs/VERIFY_OSCAR_PATHS.md)。
 
 ## 核心特性
 

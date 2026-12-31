@@ -208,6 +208,23 @@ def _patch_runner(module: ModuleType) -> None:
     _patch(cls, "_allocate_kv_cache_tensors", allocate)
     _patch(cls, "_reshape_kv_cache_tensors", reshape)
     _patch(cls, "_dummy_run", dummy_run)
+    if _read_target_config().get("mixed_length"):
+        from .integration.mixed_attention import capture_routes
+        breakable_type = getattr(module, "BreakableACLGraphWrapper", ())
+        _patch(cls, "_warmup_and_capture",
+               lambda original: capture_routes(original, breakable_type=breakable_type))
+
+        def graph_mode(original):
+            def wrapped(runner, *args, **kwargs):
+                provider = require_runtime()
+                mode = kwargs.get("cudagraph_runtime_mode")
+                provider.in_full_graph = getattr(mode, "name", None) == "FULL"
+                try:
+                    return original(runner, *args, **kwargs)
+                finally:
+                    provider.in_full_graph = False
+            return wrapped
+        _patch(cls, "_build_attention_metadata", graph_mode)
     if release_runner and hasattr(cls, "_init_kv_zero_meta") and hasattr(cls, "_zero_block_ids"):
         # #127/#128: native zeroer expands virtual128 blocks, whereas OSCAR
         # packed/window tensors already use physical pages. Do not expand twice.
@@ -272,6 +289,8 @@ def _patch_runner(module: ModuleType) -> None:
                       f"dp_size={provider.config.get('data_parallel_size', 1)} "
                       f"tp_rank={runner.tp_rank} tp_size={parallel.tensor_parallel_size} "
                       f"device={runner.device} offload={'on' if offload else 'off'}", flush=True)
+                from .integration.mixed_length import log_worker_config
+                log_worker_config(runner, provider)
                 runner._oscar_topology_logged = True
             result = original(runner, *args, **kwargs)
             if getattr(provider, "request_windows_enabled", False):
@@ -320,6 +339,9 @@ def _patch_runner(module: ModuleType) -> None:
             else:
                 # Also cover updates that bypass synchronize_input_prep.
                 wait_local_state(runner)
+            if getattr(provider, "mixed_length", False):
+                from .integration.mixed_length import prepare_worker
+                prepare_worker(runner, provider, scheduler_output)
             if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
                 from .integration.cache_release import prepare_cache_block_copies
                 scheduler_output = prepare_cache_block_copies(runner, scheduler_output)
@@ -374,7 +396,11 @@ def _read_target_config():
     # Cache planning and scheduler hooks can run before NPU workers start.
     path = Path(os.environ.get("OSCAR_TARGET_CONFIG",
                 Path(__file__).resolve().parents[1] / "configs/target.json"))
-    return json.loads(path.read_text())
+    from .integration.mixed_length import mixed_length_threshold
+    config = json.loads(path.read_text())
+    config["mixed_length_threshold"] = mixed_length_threshold(config)
+    config["mixed_length"] = config["mixed_length_threshold"] is not None
+    return config
 
 
 def _request_windows_configured():
@@ -439,6 +465,10 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                     # Match standalone OSCAR lookup/terminal boundaries so prompts
                     # <= 2*block_size (<= 4608 on TP4) are not zeroed out.
                     coordinator.skips_eagle_block_drop = True
+            mixed = _read_target_config().get("mixed_length", False)
+            if mixed:
+                from .integration.mixed_length import install_scheduler
+                install_scheduler(scheduler)
             from .integration.prefix_checkpoint import policy_for_scheduler
             policy = policy_for_scheduler(scheduler)
             scheduler._oscar_prefix_checkpoint_policy = policy
@@ -448,18 +478,35 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                 _patch_prefix_checkpoint_coordinator(type(coordinator))
                 coordinator._oscar_prefix_checkpoint_leases = PrefixCheckpointLeases(coordinator, policy)
                 _prefix_checkpoint_leases.add(coordinator._oscar_prefix_checkpoint_leases)
+                retention = "active_prompt_checkpoint_v1"
+                geometry = ""
                 for manager in getattr(coordinator, "single_type_managers", ()):
                     spec = getattr(manager, "kv_cache_spec", None)
-                    if getattr(spec, "compact_gdn", False):
-                        print("[oscar] KV_LAYOUT layout=compact_gdn full_layers=17 gdn_groups=2x24 "
-                              f"page_bytes={spec.page_size_bytes} full_tokens={spec.block_size} "
-                              f"pool_blocks={len(coordinator.block_pool.blocks)}", flush=True)
-                        break
+                    if getattr(spec, "mixed_gdn", False):
+                        layout_name = "mixed_gdn"
+                        leases = coordinator._oscar_prefix_checkpoint_leases
+                        if not mixed or len(leases.managers) != 2:
+                            raise OscarHookConflictError("mixed GDN requires two state groups and mixed routing")
+                        if connector is None:
+                            leases.enable_pressure_reclaim()
+                            retention = "pressure_aware"
+                        elif not getattr(connector, "_oscar_offload", False):
+                            raise OscarHookConflictError("mixed GDN requires the OSCAR store for offload")
+                    elif getattr(spec, "compact_gdn", False):
+                        layout_name = "compact_gdn"
+                    else:
+                        continue
+                    pool_blocks = len(coordinator.block_pool.blocks)
+                    geometry = f" gdn_groups=2x24 pool_blocks={pool_blocks}"
+                    print(f"[oscar] KV_LAYOUT layout={layout_name} full_layers=17 gdn_groups=2x24 "
+                          f"page_bytes={spec.page_size_bytes} full_tokens={spec.block_size} "
+                          f"pool_blocks={pool_blocks}", flush=True)
+                    break
                 print("[oscar] PREFIX_CHECKPOINT_FIX "
                       f"joint_tokens={policy.alignment_tokens} "
                       f"gdn_tokens={policy.state_block_tokens} "
                       "terminal=native_full_lookup low_budget=native_state_blocks "
-                      "retention=active_prompt_checkpoint_v1",
+                      f"retention={retention}{geometry}",
                       flush=True)
             return result
         return wrapped
@@ -826,6 +873,7 @@ def _patch_mtp_proposer(module: ModuleType) -> None:
             parameters = tuple(inspect.signature(original).parameters)[1:]  # exclude self
             common_index = parameters.index("common_attn_metadata") if "common_attn_metadata" in parameters else None
             rejected_index = parameters.index("num_rejected_tokens_gpu") if "num_rejected_tokens_gpu" in parameters else None
+            scheduler_index = parameters.index("scheduler_output") if "scheduler_output" in parameters else None
             native_corrects_lengths = "num_speculative_tokens" in parameters
 
             def wrapped(proposer, *args, **kwargs):
@@ -836,8 +884,10 @@ def _patch_mtp_proposer(module: ModuleType) -> None:
                     "common_attn_metadata", args[common_index] if common_index is not None and common_index < len(args) else None)
                 rejected = None if dummy else kwargs.get(
                     "num_rejected_tokens_gpu", args[rejected_index] if rejected_index is not None and rejected_index < len(args) else None)
+                scheduled = None if dummy else kwargs.get(
+                    "scheduler_output", args[scheduler_index] if scheduler_index is not None and scheduler_index < len(args) else None)
                 with native_draft_scope(proposer, dummy=dummy, common=common, rejected_tokens=rejected,
-                                        native_corrects_lengths=native_corrects_lengths):
+                                        native_corrects_lengths=native_corrects_lengths, scheduler_output=scheduled):
                     return original(proposer, *args, **kwargs)
             return wrapped
         return decorate
@@ -954,8 +1004,40 @@ def _patch_cache_planning(module):
     _patch(module, "get_kv_cache_configs", plan)
 
 
+def _patch_request(module):
+    config = _read_target_config()
+    if not config.get("mixed_length"):
+        return
+    from .integration.mixed_length import pin_request
+    threshold = config["mixed_length_threshold"]
+
+    def hashing(original):
+        def wrapped(request, *args, **kwargs):
+            pin_request(request, threshold)
+            return original(request, *args, **kwargs)
+        return wrapped
+
+    _patch(module.Request, "update_block_hashes", hashing)
+
+
+def _patch_new_request_data(module):
+    if not _read_target_config().get("mixed_length"):
+        return
+
+    def transport(original):
+        def wrapped(cls, request, *args, **kwargs):
+            item = original(cls, request, *args, **kwargs)
+            item._oscar_native = request._oscar_native
+            return item
+        return wrapped
+
+    _patch(module.NewRequestData, "from_request", transport)
+
+
 _callbacks = {
     "vllm.v1.engine.core": _patch_cache_planning,
+    "vllm.v1.request": _patch_request,
+    "vllm.v1.core.sched.output": _patch_new_request_data,
     "vllm_ascend.compilation.compiler_interface": _patch_compiler_cache,
     "vllm_ascend.platform": _patch_platform,
     "vllm_ascend.worker.model_runner_v1": _patch_runner,
@@ -972,11 +1054,15 @@ _callbacks = {
 
 
 def _patch_graph_evidence(module):
+    mixed = not _passive_only and _read_target_config().get("mixed_length", False)
     monitoring = bool(os.environ.get("OSCAR_ATTENTION_RUN_ID"))
 
     def patch_graph(builder):
         def build(original):
             inner = builder(original)
+            if mixed:
+                from .integration.mixed_attention import graph_call
+                inner = graph_call(inner, module)
             if not monitoring:
                 return inner
             from .attention_observation import worker_observation
@@ -1022,9 +1108,9 @@ def _patch_graph_evidence(module):
         if not os.environ.get("OSCAR_TRACE_DIR") and not _diagnostic_requested():
             patch_graph(flight_graph)
     # Native acl_graph.py:138-257 owns the capture/replay branch. Hook only
-    # when explicitly collecting probe evidence, not in performance runs.
+    # for mixed graph dispatch or when explicitly collecting probe evidence.
     if not os.environ.get("OSCAR_TRACE_DIR") and not _diagnostic_requested():
-        if monitoring:
+        if monitoring or mixed:
             patch_graph(lambda original: original)
         return
     def observe(original):

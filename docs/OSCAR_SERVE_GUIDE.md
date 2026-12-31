@@ -61,11 +61,12 @@ pip install --no-build-isolation -e .
 
 ### `--oscar-config` 完整字段与默认值
 
-不传 `--oscar-config` 或传入 `--oscar-config '{}'` 时，全部使用下表默认值（与线上已验证的 `candidate` 配方完全一致）：
+在 explore 上，`--enable-oscar` 省略配置时使用下表默认值。详见[混合路由与复测方式](MIXED_LENGTH.md)。
 
 | 字段名 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `variant` | `"candidate" \| "baseline"` | `"candidate"` | 运行档位。`candidate` 启用完整的 BF16 对齐 + official math + striped cache + C4/C16 加速组合；`baseline` 为历史 FP32 路线（不支持 offload）。 |
+| `mixed_length_threshold` | 正整数或 JSON `null` | `16384` | 默认 candidate 配方按首次输入 token 数分流，小于门限走原生 BF16，其余走 OSCAR INT2。设为 `null` 沿用全 OSCAR，阈值调整后重启。 |
 | `attention_opts` | `string \| null` | `null`（candidate 下默认全开 `2,3,4`） | candidate 注意力优化项，如 `"2,3,4"`、`"2,4"` 或 `"none"`。 |
 | `rotation_dir` | `string \| null` | `null` | 旋转矩阵所在目录（与 `rotation_artifact` 互斥）。见下方“旋转矩阵行为规则”。 |
 | `rotation_artifact` | `string \| null` | `null` | 旋转矩阵 `.pt` 文件精确路径（如 `/path/to/calibrated.pt`，与 `rotation_dir` 互斥）。 |

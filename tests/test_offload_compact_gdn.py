@@ -1,4 +1,4 @@
-"""CPU packed_v2 transfers across two compact v0.30 pools.
+"""CPU packed_v2 transfers across compact and mixed v0.30 pools.
 
 Exercise registered scatter/gather bytes with the SDK-shaped PointerStore.  The
 two pools deliberately have different capacities and different physical IDs.
@@ -32,13 +32,15 @@ def _full(i):
     return f"model.layers.{4 * i + 3}.self_attn.attn" if i < 16 else "mtp.layers.0.self_attn.attn"
 
 
-def _worker(native_groups, bridge, case, mp, store, *, count, compact=True):
+def _worker(native_groups, bridge, case, mp, store, *, count, compact=True, mixed=False):
     api, ours, _, utils, _, _ = native_groups
     cfg, original = _target(native_groups)
     config, _, _, fingerprint = case
     original = {(_full(int(k.split(".")[1])) if k.startswith("full.") else k): spec
                 for k, spec in original.items()}
     # Test the production physical strides without invoking the NPU kernels.
+    if mixed:
+        config = dict(config, mixed_length_threshold=16384)
     provider = AscendRuntimeProvider(variant_config(dict(
         config, enable_prefix_caching=True, kv_offload={"enabled": True}), "candidate"))
     provider._offload_rotation_identity = rotation_artifact_identity({"model_fingerprint": fingerprint})
@@ -50,7 +52,8 @@ def _worker(native_groups, bridge, case, mp, store, *, count, compact=True):
         specs = provider.transform_kv_cache_specs(NS(vllm_config=cfg, parallel_config=cfg.parallel_config), original)
     else:
         specs = ours.transform_native_specs(original, metadata_bytes=4)
-    assert specs[_full(0)].compact_gdn is compact
+    assert specs[_full(0)].compact_gdn is (compact and not mixed)
+    assert specs[_full(0)].mixed_gdn is mixed
     groups = utils.get_kv_cache_groups(cfg, specs)
     plan = utils.get_kv_cache_config_from_groups(cfg, groups, count * 17 * specs[_full(0)].page_size_bytes)
     plan, = regroup([plan])
@@ -125,16 +128,66 @@ def test_original_and_compact_namespaces_are_isolated(native_groups, bridge_modu
     compact.transport.close()
 
 
+def _transfer_checkpoint(src, dst, store, live, restored, source, target, accepted, local_tokens, *, native=False):
+    """Exercise a real scatter/gather and check all 48 recurrent states."""
+    # Guard the null page, which can alias FULL tag initialization.
+    for i in range(48):
+        for t in restored[f"gdn.{i}"]:
+            t[0].fill_(211)
+    for i in range(48):
+        name = f"gdn.{i}"
+        conv, temporal = live[name]
+        ids = source[src._group_for_layer[name]]
+        for row in range(6):
+            conv[ids[5], row].fill_(i * 3 + row + 1)
+        for column in range(4):
+            temporal[ids[5 + column]].fill_(i * 4 + column + 1)
+    states = copy_canonical_mamba(src.runner, source, 5, accepted, clone=False)
+    assert len(states) == 96
+    if accepted == 1:
+        req = NS(request_id="r", _oscar_native=native, block_hashes=[bytes([i]) for i in range(6)])
+        plan = prefix_plan(req, 1, 0, 4608, source, src.geometry, 768)
+        if native:
+            req._oscar_native = False
+            other = prefix_plan(req, 1, 0, 4608, source, src.geometry, 768)
+            assert set(expected_keys(src.namespace, 1, plan, src.geometry)).isdisjoint(
+                expected_keys(src.namespace, 1, other, src.geometry))
+    else:
+        plan = PayloadPlan("r", 1, 1, 0, 4606, source, "private/bf16" if native else "private", native=native)
+    stats = src._save_resolved(plan, NS(committed_tokens=plan.committed_tokens, block_ids=source, mamba=states))
+    assert stats["gdn_bytes"] == 48 * 414 * 1024
+    assert set(store.objects) == set(expected_keys(src.namespace, 1, plan, src.geometry))
+    for chunk in range(3):
+        assert len(store.objects[packed_gdn_key(src.namespace, 0, plan, chunk)]) == 16 * 414 * 1024
+    src.transport.close()
+    plan = replace(plan, block_ids=target, local_tokens=local_tokens)
+    reads = expected_keys(dst.namespace, 1, plan, dst.geometry, loading=True)
+    for key in set(store.objects).difference(reads):
+        del store.objects[key]
+    dst._load_payload(plan)
+    for i in range(48):
+        name = f"gdn.{i}"
+        conv, temporal = restored[name]
+        page = target[dst._group_for_layer[name]][5]
+        assert torch.all(temporal[page] == i * 4 + accepted)
+        for row in range(6):
+            expected = i * 3 + row + accepted if row + accepted <= 6 else 0
+            assert torch.all(conv[page, row] == expected)
+        assert torch.all(temporal[0] == 211) and torch.all(conv[0] == 211)
+    return plan, stats
+
+
+@pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("accepted,local_tokens", [
     (1, 0),       # Shared PC including both windows.
     (1, 2304),    # Existing local FULL page and sink must remain intact.
     (4, 0),       # MTP private swap with a partial final FULL page.
 ])
 def test_compact_gdn_round_trip(native_groups, bridge_module, namespace_case, monkeypatch,
-                                 accepted, local_tokens):
+                                 accepted, local_tokens, mixed):
     store = PointerStore()
-    src, live, provider = _worker(native_groups, bridge_module, namespace_case, monkeypatch, store, count=12)
-    dst, restored, _ = _worker(native_groups, bridge_module, namespace_case, monkeypatch, store, count=10)
+    src, live, provider = _worker(native_groups, bridge_module, namespace_case, monkeypatch, store, count=12, mixed=mixed)
+    dst, restored, _ = _worker(native_groups, bridge_module, namespace_case, monkeypatch, store, count=10, mixed=mixed)
     assert src.namespace == dst.namespace
     assert src.geometry == dst.geometry
     assert src.cache_config.num_blocks != dst.cache_config.num_blocks
@@ -147,10 +200,6 @@ def test_compact_gdn_round_trip(native_groups, bridge_module, namespace_case, mo
     # page 5) is followed by three speculative slots on the source side.
     source = ((2, 1), (0,) * 5 + (4, 5, 6, 7), (0,) * 5 + (8, 9, 10, 11))
     target = ((6, 2), (0,) * 5 + (8,), (0,) * 5 + (7,))
-    # Guard the null page, which can alias FULL tag initialization.
-    for i in range(48):
-        for t in restored[f"gdn.{i}"]:
-            t[0].fill_(211)
     # Page-local tags wrap through recent + speculative rows. The FULL
     # endpoint is exactly aligned for PC and two tokens short for swap.
     tag_rows = []
@@ -172,32 +221,7 @@ def test_compact_gdn_round_trip(native_groups, bridge_module, namespace_case, mo
         for c in dst.exports[name].components:
             for page in target[0]:
                 c.tensor[page].fill_(190)
-    for i in range(48):
-        name = f"gdn.{i}"
-        conv, temporal = live[name]
-        ids = source[src._group_for_layer[name]]
-        for row in range(6):
-            conv[ids[5], row].fill_(i * 3 + row + 1)
-        for column in range(4):
-            temporal[ids[5 + column]].fill_(i * 4 + column + 1)
-    states = copy_canonical_mamba(src.runner, source, 5, accepted, clone=False)
-    assert len(states) == 96
-    if accepted == 1:
-        req = NS(request_id="r", block_hashes=[bytes([i]) for i in range(6)])
-        plan = prefix_plan(req, 1, 0, 4608, source, src.geometry, 768)
-    else:
-        plan = PayloadPlan("r", 1, 1, 0, 4606, source, "private")
-    stats = src._save_resolved(plan, NS(committed_tokens=plan.committed_tokens, block_ids=source, mamba=states))
-    assert stats["gdn_bytes"] == 48 * 414 * 1024
-    assert set(store.objects) == set(expected_keys(src.namespace, 1, plan, src.geometry))
-    for chunk in range(3):
-        assert len(store.objects[packed_gdn_key(src.namespace, 0, plan, chunk)]) == 16 * 414 * 1024
-    src.transport.close()
-    plan = replace(plan, block_ids=target, local_tokens=local_tokens)
-    reads = expected_keys(dst.namespace, 1, plan, dst.geometry, loading=True)
-    for key in set(store.objects).difference(reads):
-        del store.objects[key]
-    dst._load_payload(plan)
+    plan, _ = _transfer_checkpoint(src, dst, store, live, restored, source, target, accepted, local_tokens)
     for i in range(17):
         export = dst.exports[_full(i)]
         sink = export.format_metadata["sink_tokens"]
@@ -217,15 +241,44 @@ def test_compact_gdn_round_trip(native_groups, bridge_module, namespace_case, mo
                 else:
                     assert torch.all(c.tensor[page, :sink] == (190 if logical else value))
                     assert torch.all(c.tensor[page, sink:] == (value if logical else 190))
-    for i in range(48):
-        name = f"gdn.{i}"
-        conv, temporal = restored[name]
-        page = target[dst._group_for_layer[name]][5]
-        assert torch.all(temporal[page] == i * 4 + accepted)
-        for row in range(6):
-            expected = i * 3 + row + accepted if row + accepted <= 6 else 0
-            assert torch.all(conv[page, row] == expected)
-        assert torch.all(temporal[0] == 211) and torch.all(conv[0] == 211)
+    dst.transport.close()
+
+
+@pytest.mark.parametrize("private,local", [(False, 0), (False, 2304), (True, 2304)])
+def test_mixed_native_gdn_round_trip(native_groups, bridge_module, namespace_case, monkeypatch, private, local):
+    """Native 768-token pages, all 17 FULL layers and both 24-layer state groups."""
+    store = PointerStore()
+    src, live, provider = _worker(native_groups, bridge_module, namespace_case, monkeypatch,
+                                  store, count=15, mixed=True)
+    dst, restored, _ = _worker(native_groups, bridge_module, namespace_case, monkeypatch,
+                                store, count=11, mixed=True)
+    assert src.namespace == dst.namespace
+    assert src.geometry == dst.geometry
+    state = provider.layers[_full(0)]
+    assert state.spec.page_size_bytes == 768 * 1024
+    swapped = replace(state, native_kv=state.native_kv[::-1])
+    with pytest.raises(ValueError, match="physical native BF16 layout"):
+        export_layer_cache(_full(0), live[_full(0)], state=swapped)
+
+    source = ((2, 1, 3, 14, 13, 12), (0,) * 5 + (4, 5, 6, 7), (0,) * 5 + (8, 9, 10, 11))
+    target = ((10, 1, 2, 6, 4, 9), (0,) * 5 + (8,), (0,) * 5 + (7,))
+    for i in range(17):
+        name = _full(i)
+        for stream, tensor in enumerate(src._native_layers[name].native_kv):
+            for logical, page in enumerate(source[0]):
+                tensor[page * 6:page * 6 + 6].fill_(i * 12 + logical * 2 + stream + 1)
+        for tensor in dst._native_layers[name].native_kv:
+            for page in target[0]:
+                tensor[page * 6:page * 6 + 6].fill_(-1)
+    _, stats = _transfer_checkpoint(src, dst, store, live, restored, source, target, 4 if private else 1,
+                                    local, native=True)
+    assert stats["window_bytes"] == 0
+    assert stats["packed_bytes"] == 17 * 6 * 768 * 1024
+    for i in range(17):
+        for stream, tensor in enumerate(dst._native_layers[_full(i)].native_kv):
+            for logical, page in enumerate(target[0]):
+                expected = -1 if logical * 768 < local else i * 12 + logical * 2 + stream + 1
+                assert torch.all(tensor[page * 6:page * 6 + 6] == expected)
     dst.transport.close()
 
 
@@ -306,3 +359,52 @@ def test_external_history_is_not_a_shorter_terminal(native_groups, bridge_module
     assert cache.find_longest_cache_hit(rebuilt.block_hashes, total - 1)[1] == 3 * 2304
     guard.close()
     assert cache.find_longest_cache_hit == guard.native_lookup
+
+
+def test_mixed_bf16_skips_packed_window_guard(bridge_module):
+    """An earlier INT2 transfer must not change native lookup, preemption or resume."""
+    from oscar_ascend.integration.mixed_length import bind_geometry
+    from oscar_ascend.offload.scheduler import OffloadLifecycleError, SnapshotAck
+
+    manager = NS(block_size=2304, kv_cache_spec=NS(storage_block_size=2304))
+    coord = NS(lcm_block_size=2304, single_type_managers=[manager], block_pool=NS(),
+               find_longest_cache_hit=lambda hashes, limit: (([],), limit, 0))
+    ids = ((1, 2, 3, 4, 5, 6),)
+    cache = NS(coordinator=coord, get_blocks=lambda rid: ids,
+               estimate_cached_tokens=lambda req: coord.find_longest_cache_hit([], 4608)[1])
+    scheduler = NS(kv_cache_manager=cache, cache_config=NS(enable_prefix_caching=True, mamba_cache_mode="align"),
+                   parallel_config=NS(tensor_parallel_size=1))
+    bind_geometry(scheduler, [(manager, "block_size", 768), (manager, "kv_cache_spec", NS())])
+    sender = object.__new__(bridge_module.OscarAscendStoreConnector)
+    sender.scheduler_state = None
+    sender._init_load_state(True)
+    sender._restores = []
+    sender.bind_scheduler(scheduler)
+    state = sender.scheduler_state
+    guard = state.window_guard
+    guard.missing.add(7)
+    req = NS(request_id="short", _oscar_native=True, num_prompt_tokens=4609,
+             num_computed_tokens=4608, all_token_ids=list(range(4609)))
+    gen = state.observe_request(req)
+    sender._prefix_matches = {"short": PayloadPlan("short", gen, 0, 0, 4608, (), "p/bf16", native=True)}
+    assert cache.estimate_cached_tokens(req) == 4608
+    req._oscar_native = False
+    with pytest.raises(OffloadLifecycleError, match="prefix restore changed KV format"):
+        sender.update_state_after_alloc(req, ids, 4608)
+    req._oscar_native = True
+    sender.update_state_after_alloc(req, ids, 4608)
+    assert sender._restores[-1].native and guard.missing == {7}
+
+    snap = state.before_preempt(req)
+    assert snap.native and not snap.missing_recent
+    assert state.acknowledge(SnapshotAck(*snap.identity, 4608, 0, "private/bf16"))
+    sender._swap_payloads = {snap.identity: NS(restore_queued=False)}
+    req._oscar_native = False
+    with pytest.raises(OffloadLifecycleError, match="private restore changed KV format"):
+        state.match_resume(req, 2304)
+    req._oscar_native = True
+    assert state.match_resume(req, 2304) == (2304, False)
+    sender.update_state_after_alloc(req, ids, 2304)
+    assert sender._restores[-1].native and sender._restores[-1].local_tokens == 2304
+    assert guard.missing == {7}
+    guard.close()

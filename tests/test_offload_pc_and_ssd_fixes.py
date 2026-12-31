@@ -220,18 +220,23 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
 
         return conn_mod, connector, scheduler, requests, blocks, simulate_worker_publish
 
-    def test_tp4_same_step_cold_prefix_has_one_producer_per_content(self):
-        for shared, expected in ((True, 1), (False, 2)):
-            with self.subTest(shared=shared), tempfile.TemporaryDirectory() as tmpdir:
+    def test_tp4_same_step_cold_prefix_has_one_producer_per_content_and_format(self):
+        for routes, shared, expected in (
+            ((True, True), True, 1), ((False, False), True, 1),
+            ((True, False), True, 2), ((True, True), False, 2),
+        ):
+            with self.subTest(routes=routes, shared=shared), tempfile.TemporaryDirectory() as tmpdir:
                 store = _DirStoreBackedMemory(Path(tmpdir))
                 _, connector, _, requests, blocks, publish = self._build_scheduler_connector(store)
-                for i in range(2):
+                connector.geometry[0]["native_block_size"] = 768
+                for i, native in enumerate(routes):
                     rid = str(i)
                     hashes = _make_block_hashes(b"shared" if shared else rid.encode(), 21)
-                    req = _make_request(rid, 16500, hashes, num_computed_tokens=13824)
+                    req = _make_request(rid, 16383 if native else 16500, hashes, num_computed_tokens=13824)
+                    req._oscar_native = native
                     requests[rid] = req
                     start = 100 * i + 1
-                    blocks[rid] = (tuple(range(start, start + 7)),
+                    blocks[rid] = (tuple(range(start, start + (21 if native else 7))),
                                    tuple(range(start + 30, start + 51)))
                 step = connector.build_connector_meta(NS(
                     num_scheduled_tokens={"0": 2304, "1": 2304}, scheduled_spec_decode_tokens={}))
@@ -244,6 +249,7 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
                 self.assertFalse(connector._prefix_publications)
                 for rid, req in requests.items():
                     reader = _make_request("read-" + rid, req.num_prompt_tokens, req.block_hashes)
+                    reader._oscar_native = req._oscar_native
                     self.assertEqual(connector.get_num_new_matched_tokens(reader, 0), (16128, True))
 
     def test_same_index_with_inconsistent_page_hashes_fails_before_dispatch(self):
@@ -363,28 +369,30 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
     def test_partial_hbm_hit_requires_only_remote_suffix_and_endpoint_on_every_rank(self):
         from oscar_ascend.offload.plans import expected_keys, packed_gdn_key
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = _DirStoreBackedMemory(Path(tmpdir))
-            _, connector, _, requests, blocks, publish = self._build_scheduler_connector(store)
-            connector.geometry[0].update(format={"sink_tokens": 64})
-            req = requests["a"] = _make_request("a", 5000, _make_block_hashes(b"partial", 6))
-            blocks["a"] = (tuple(range(6)), tuple(range(6)))
-            meta = connector.build_connector_meta(NS(
-                num_scheduled_tokens={"a": 4608}, scheduled_spec_decode_tokens={}))
-            publish(meta)
-            plan = meta.prefixes[0]
-            data = replace(plan, base_key=f"prefix/data/{plan.base_key}")
-            rank0 = expected_keys(connector.namespace, 1, data, connector.geometry)
-            # HBM owns [0,2304) including the sink. Evict its remote copy.
-            for key in (rank0[0], rank0[2]):
-                store.objects.remove(key)
-            self.assertEqual(connector.get_num_new_matched_tokens(req, 0), (0, False))
-            self.assertEqual(connector.get_num_new_matched_tokens(req, 2304), (2304, True))
-            # The second half and recurrent endpoint are mandatory on every rank.
-            for key in (rank0[-2], packed_gdn_key(connector.namespace, 3, data, 0)):
-                store.objects.remove(key)
-                self.assertEqual(connector.get_num_new_matched_tokens(req, 2304), (0, False))
-                store.objects.add(key)
+        for native in (False, True):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as tmpdir:
+                store = _DirStoreBackedMemory(Path(tmpdir))
+                _, connector, _, requests, blocks, publish = self._build_scheduler_connector(store)
+                connector.geometry[0].update(native_block_size=768, format={"sink_tokens": 64})
+                req = requests["a"] = _make_request("a", 5000, _make_block_hashes(b"partial", 6))
+                req._oscar_native = native
+                blocks["a"] = (tuple(range(6)), tuple(range(6)))
+                meta = connector.build_connector_meta(NS(
+                    num_scheduled_tokens={"a": 4608}, scheduled_spec_decode_tokens={}))
+                publish(meta)
+                plan = meta.prefixes[0]
+                data = replace(plan, base_key=f"prefix/data/{plan.base_key}")
+                rank0 = expected_keys(connector.namespace, 1, data, connector.geometry)
+                # HBM owns [0,2304) including the sink. Evict its remote copy.
+                for key in (rank0[:3] if native else (rank0[0], rank0[2])):
+                    store.objects.remove(key)
+                self.assertEqual(connector.get_num_new_matched_tokens(req, 0), (0, False))
+                self.assertEqual(connector.get_num_new_matched_tokens(req, 2304), (2304, True))
+                # The second half and recurrent endpoint are mandatory on every rank.
+                for key in (rank0[-2], packed_gdn_key(connector.namespace, 3, data, 0)):
+                    store.objects.remove(key)
+                    self.assertEqual(connector.get_num_new_matched_tokens(req, 2304), (0, False))
+                    store.objects.add(key)
 
     def test_prefix_rejects_another_checkpoints_gdn_with_matching_full_pages(self):
         from oscar_ascend.offload.plans import expected_keys
@@ -399,7 +407,7 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
                 num_scheduled_tokens={"a": 2304}, scheduled_spec_decode_tokens={}))
             publish(meta)
             manifest = next(iter(store.manifests.values()))
-            foreign = replace(meta.prefixes[0], base_key=manifest["base_key"] + "/foreign")
+            foreign = replace(meta.prefixes[0], base_key=manifest["base_key"] + "/bf16")
             keys = expected_keys(connector.namespace, connector.world_size, foreign, connector.geometry)
             store.put_payloads(keys)
             manifest.update(base_key=foreign.base_key, keys=list(keys))
@@ -568,6 +576,23 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
         self.assertEqual(len(keys), 4 * 31)
         self.assertEqual(len(set(keys)), 4 * 31)
         self.assertTrue(all(k.startswith("oscar-kv-v2:") and "/" not in k for k in keys))
+
+        # A 4608-token BF16 prefix spans six pages in each of the two
+        # FULL objects per page (16 target layers and the MTP layer).
+        for layer in geometry:
+            if layer["cache_family"] == "oscar_full":
+                layer["native_block_size"] = 768
+        partial = replace(plan, native=True, committed_tokens=4608, local_tokens=2304,
+                          base_key=plan.base_key + "/bf16", page_hashes=(("block:768", hashes[:6]),))
+        full = expected_keys("ns-qwen27b", 4, partial, geometry)
+        reads = expected_keys("ns-qwen27b", 4, partial, geometry, loading=True)
+        self.assertEqual(len(full), 4 * 15)
+        self.assertEqual(len(set(full)), 4 * 15)
+        self.assertEqual(len(reads), 4 * 9)
+        for rank in range(4):
+            shard = full[rank * 15:(rank + 1) * 15]
+            # Last three target pages, last three MTP pages, all GDN chunks.
+            self.assertEqual(reads[rank * 9:(rank + 1) * 9], shard[3:6] + shard[9:])
 
     def test_packed_v2_real_byte_roundtrip_endpoint_windows_dedup_and_duplicate_tolerance(self):
         """End-to-end ctypes DMA verification of packed v2 save/load, endpoint-only windows,

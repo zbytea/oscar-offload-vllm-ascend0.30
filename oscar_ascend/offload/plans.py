@@ -30,6 +30,7 @@ class PayloadPlan:
     # Optional content-addressed FULL page hashes for immutable shared prefix pages.
     page_hashes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     local_tokens: int = 0
+    native: bool = False
 
 
 def _digest_key(namespace: str, rank: int, tail: str) -> str:
@@ -40,7 +41,7 @@ def _digest_key(namespace: str, rank: int, tail: str) -> str:
     return PACKED_KEY_PREFIX + hashlib.sha256(identity).hexdigest()
 
 
-def full_layer_groups(geometry) -> tuple[tuple[int, int, tuple[dict, ...]], ...]:
+def full_layer_groups(geometry, *, native=False) -> tuple[tuple[int, int, tuple[dict, ...]], ...]:
     """Partition oscar_full layers by storage_block_size in deterministic geometry order.
 
     Returns tuples of (group_index, storage_block_size, layers).
@@ -50,12 +51,20 @@ def full_layer_groups(geometry) -> tuple[tuple[int, int, tuple[dict, ...]], ...]
     for layer in geometry:
         if layer["cache_family"] != "oscar_full":
             continue
-        block = int(layer["storage_block_size"])
+        block = int(layer["native_block_size" if native else "storage_block_size"])
         if block not in by_block:
             by_block[block] = []
             order.append(block)
         by_block[block].append(layer)
-    return tuple((idx, block, tuple(by_block[block])) for idx, block in enumerate(order))
+    # Native K and V each consume one vector entry. Keep each scatter
+    # list within 32 segments even when a draft FULL layer is present.
+    groups = []
+    for block in order:
+        layers = by_block[block]
+        chunk = 16 if native else len(layers)
+        for start in range(0, len(layers), chunk):
+            groups.append((len(groups), block, tuple(layers[start:start + chunk])))
+    return tuple(groups)
 
 
 def gdn_layer_chunks(geometry, *, max_layers: int = GDN_PACK_MAX_LAYERS) -> tuple[tuple[int, int, str, tuple[dict, ...]], ...]:
@@ -157,9 +166,9 @@ def payload_key_sets(namespace: str, world_size: int, plan: PayloadPlan, geometr
     for layer in geometry:
         if layer["cache_family"] not in ("oscar_full", "gdn"):
             raise ValueError(f"unrecognized offload cache family {layer['cache_family']!r}")
-    full_groups = full_layer_groups(geometry)
+    full_groups = full_layer_groups(geometry, native=plan.native)
     gdn_chunks = gdn_layer_chunks(geometry)
-    kind = "swap_full" if plan.version else "packed"
+    kind = "native_bf16" if plan.native else ("swap_full" if plan.version else "packed")
     inventory = []
     reads = []
     for rank in range(world_size):
@@ -172,7 +181,7 @@ def payload_key_sets(namespace: str, world_size: int, plan: PayloadPlan, geometr
                     namespace, rank, plan, group_index, block_size, layers, kind, page))
             if start:
                 reads.extend(inventory[first + start:])
-            if plan.version == 0:
+            if not plan.native and plan.version == 0:
                 if group_sink_tokens(layers) > 0:
                     inventory.append(packed_full_key(
                         namespace, rank, plan, group_index, block_size, layers, "sink", 0))
@@ -199,7 +208,7 @@ def expected_keys(namespace: str, world_size: int, plan: PayloadPlan, geometry,
 def snapshot_key(session: str, snapshot, committed: int) -> str:
     request = hashlib.sha256(snapshot.request_id.encode()).hexdigest()
     return (f"swap/{session}/{request}/g{snapshot.generation}/v{snapshot.version}"
-            f"/e{snapshot.epoch}/n{committed}")
+            f"/e{snapshot.epoch}/n{committed}" + ("/bf16" if getattr(snapshot, "native", False) else ""))
 
 
 def hash_at(request, tokens: int, hash_block_size: int) -> str:
@@ -223,9 +232,10 @@ def prefix_identity(request, tokens: int, geometry, hash_block_size: int) -> str
     for layer in geometry:
         if layer["cache_family"] != "oscar_full":
             continue
-        if tokens % layer["storage_block_size"]:
+        field = "native_block_size" if getattr(request, "_oscar_native", False) else "storage_block_size"
+        if tokens % layer[field]:
             raise ValueError("prefix publication requires a complete physical FULL page")
-    return f"prefix/state/{digest}"
+    return f"prefix/state/{digest}" + ("/bf16" if getattr(request, "_oscar_native", False) else "")
 
 
 def prefix_plan(request, generation: int, epoch: int, tokens: int, blocks,
@@ -234,12 +244,13 @@ def prefix_plan(request, generation: int, epoch: int, tokens: int, blocks,
     from .scheduler import freeze_block_ids
     geometry = tuple(geometry)
     identity = prefix_identity(request, tokens, geometry, hash_block_size)
+    native = getattr(request, "_oscar_native", False)
     page_hashes = []
     if include_page_hashes:
         seen_blocks: set[int] = set()
         for layer in geometry:
             if layer["cache_family"] == "oscar_full":
-                block = int(layer["storage_block_size"])
+                block = int(layer["native_block_size" if native else "storage_block_size"])
                 if block in seen_blocks:
                     continue
                 seen_blocks.add(block)
@@ -247,4 +258,4 @@ def prefix_plan(request, generation: int, epoch: int, tokens: int, blocks,
                     hash_at(request, end, hash_block_size) for end in range(block, tokens + 1, block))))
     return PayloadPlan(request.request_id, generation, 0, epoch, tokens,
                        freeze_block_ids(blocks), identity,
-                       tuple(page_hashes), local_tokens)
+                       tuple(page_hashes), local_tokens, native=native)

@@ -275,7 +275,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if previous is not None and previous != ack:
             raise OffloadLifecycleError("conflicting private swap completion receipt")
         plan = PayloadPlan(ack.request_id, ack.generation, ack.version, ack.epoch,
-                           ack.committed_tokens, (), ack.payload_key)
+                           ack.committed_tokens, (), ack.payload_key, native=record.snapshot.native)
         if record.plan is not None and record.plan != plan:
             raise OffloadLifecycleError("TP private swap completions disagree")
         record.plan = plan
@@ -334,7 +334,19 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             loaded_rotation_identity=provider._offload_rotation_identity)
         self.namespace = identity.digest
         self.geometry = tuple(self.exports[name].geometry() for name in sorted(self.exports))
-        self.transport.register_buffers(registration_regions(self.exports),
+        self._native_layers = {}
+        if getattr(provider, "mixed_length", False):
+            for layer in self.geometry:
+                if layer["cache_family"] == "oscar_full":
+                    name = layer["layer_name"]
+                    self._native_layers[name] = provider.layers[name]
+                    if "native_block_size" not in layer["format"]:
+                        raise OffloadLifecycleError("mixed offload requires native BF16 aliases")
+                    layer.update(native_block_size=layer["format"]["native_block_size"],
+                                 native_kernel_stride=layer["format"]["native_kernel_stride"])
+        registered = registration_regions(self.exports, raw_owners=(
+            state.raw for state in self._native_layers.values()))
+        self.transport.register_buffers(registered,
             owners=tuple(t for export in self.exports.values() for t in export.connector_cache))
         # One fixed zero tail completes a canonical conv slice; raw states and
         # model tensors never change during save. Size is independent of history.
@@ -595,11 +607,14 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._restores.append(PayloadPlan(
                 request.request_id, snap.generation, snap.version, snap.epoch,
                 restore.committed_tokens, restore.block_ids, restore.payload_keys[0],
-                local_tokens=restore.committed_tokens - num_external_tokens))
+                local_tokens=restore.committed_tokens - num_external_tokens, native=snap.native))
             self._swap_payloads[snap.identity].restore_queued = True
             self.scheduler_state.restored(request.request_id, snap.generation, snap.version)
         else:
-            plan = self._prefix_matches.pop(request.request_id)
+            plan = self._prefix_matches[request.request_id]
+            if plan.native != getattr(request, "_oscar_native", False):
+                raise OffloadLifecycleError("prefix restore changed KV format")
+            del self._prefix_matches[request.request_id]
             self._restores.append(replace(plan, block_ids=freeze_block_ids(blocks)))
         if self.scheduler_state.window_guard is not None:
             self.scheduler_state.window_guard.restoring(
@@ -670,7 +685,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 key = self._prefix_index_key(plan.base_key)
                 first = indexed.setdefault(key, plan)
                 if first is not plan and (
-                    first.base_key != plan.base_key
+                    first.base_key != plan.base_key or first.native != plan.native
                     or first.committed_tokens != plan.committed_tokens
                     or first.page_hashes != plan.page_hashes
                 ):
@@ -781,7 +796,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         packed_bytes = 0
         window_bytes = 0
         gdn_bytes = 0
-        for group_index, block_size, layers in full_layer_groups(self.geometry):
+        for group_index, block_size, layers in full_layer_groups(self.geometry, native=plan.native):
             count = math.ceil(plan.committed_tokens / block_size)
             start = first_load_page(plan, block_size) if loading else 0
             full_pages += count - start
@@ -789,7 +804,21 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 ids = plan.block_ids[self._group_for_layer[layer["layer_name"]]]
                 if count > len(ids):
                     raise OffloadLifecycleError("FULL snapshot exceeds its physical block table")
-            if plan.version == 0:
+            if plan.native:
+                from ..integration.mixed_length import native_segments
+                for logical in range(start, count):
+                    key = packed_full_key(self.namespace, self.rank, plan, group_index,
+                                          block_size, layers, "native_bf16", logical)
+                    segments = []
+                    for layer in layers:
+                        name = layer["layer_name"]
+                        page = plan.block_ids[self._group_for_layer[name]][logical]
+                        for address, length in native_segments(self._native_layers[name], page):
+                            segments.append(ByteSegment(address, length))
+                    obj = TransferObject(key, tuple(segments))
+                    objects.append(obj)
+                    packed_bytes += obj.nbytes
+            elif plan.version == 0:
                 for logical in range(start, count):
                     key = packed_full_key(
                         self.namespace, self.rank, plan, group_index, block_size,
@@ -946,7 +975,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             key = snapshot_key(metadata.session, snapshot, count)
             if count:
                 plan = PayloadPlan(snapshot.request_id, snapshot.generation, snapshot.version,
-                                   snapshot.epoch, count, resolved.block_ids, key)
+                                   snapshot.epoch, count, resolved.block_ids, key, native=snapshot.native)
                 self._save_resolved(plan, resolved)
                 print(f"[oscar] KV_OFFLOAD_SWAP_SAVE request={snapshot.request_id} "
                       f"tokens={count} rank={self.rank} generation={snapshot.generation} "
@@ -1070,7 +1099,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         for plan in metadata.prefixes:
             snapshot = RequestSnapshot(plan.request_id, plan.generation, 0, plan.epoch,
                 plan.block_ids, plan.committed_tokens, plan.committed_tokens + 1,
-                0, token_digest(()), runner.cache_config.mamba_cache_mode)
+                0, token_digest(()), runner.cache_config.mamba_cache_mode, native=plan.native)
             resolved = self.tracker.resolve(runner, snapshot, clone=False)
             index_key = self._prefix_index_key(plan.base_key, metadata.prefix_view)
             # Content-addressed deterministic prefix payload identity:

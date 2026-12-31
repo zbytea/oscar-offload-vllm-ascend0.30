@@ -34,14 +34,16 @@ def _target(native_groups):
     return config, specs
 
 
-def compact_groups(native_groups):
+def compact_groups(native_groups, *, mixed=False):
     """Build the target physical specs before v0.30 allocates per-rank owners."""
     interface, ours, registry, utils, _, _ = native_groups
     config, specs = _target(native_groups)
     converted = ours.transform_native_specs(specs, metadata_bytes=4)
-    paired = ours.compact_gdn_specs(converted, config)
-    assert paired["full.0"].compact_gdn and paired["full.0"].page_size_bytes == 665600
-    assert paired["gdn.0"].page_size_bytes == 665600
+    paired = ours.compact_gdn_specs(converted, config, mixed=mixed)
+    page = 786432 if mixed else 665600
+    assert paired["full.0"].compact_gdn is not mixed
+    assert paired["full.0"].mixed_gdn is mixed
+    assert paired["full.0"].page_size_bytes == paired["gdn.0"].page_size_bytes == page
     return interface, ours, registry, utils, config, utils.get_kv_cache_groups(config, paired)
 
 
@@ -59,9 +61,10 @@ def test_unchanged_native_workers(native_groups):
 
 @pytest.mark.parametrize("offload", [False, True])
 @pytest.mark.parametrize("recent", [256, 288])
-def test_default_target_and_other_windows(native_groups, monkeypatch, offload, recent):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_default_target_and_other_windows(native_groups, monkeypatch, offload, recent, mixed):
     config, specs = _target(native_groups)
-    target = variant_config(dict(sink_tokens=64, recent_tokens=recent,
+    target = variant_config(dict(sink_tokens=64, recent_tokens=recent, mixed_length=mixed,
                                  speculative_config={"num_speculative_tokens": 3},
                                  enable_prefix_caching=True, kv_offload={"enabled": offload}), "candidate")
     config.kv_transfer_config = NS(**transfer_config(target)) if offload else None
@@ -70,9 +73,10 @@ def test_default_target_and_other_windows(native_groups, monkeypatch, offload, r
     monkeypatch.delenv("OSCAR_ATTENTION_RUN_ID", raising=False)
     converted = provider.transform_kv_cache_specs(runner, specs)
     full = converted["full.0"]
-    assert full.compact_gdn == (recent == 256)
+    assert full.compact_gdn == (recent == 256 and not mixed)
+    assert full.mixed_gdn == (recent == 256 and mixed)
     assert full.block_size == 2304 and full.metadata_bytes == 4
-    assert {s.page_size_bytes for s in converted.values()} == ({665600} if recent == 256 else {817152})
+    assert {s.page_size_bytes for s in converted.values()} == ({786432 if mixed else 665600} if recent == 256 else {817152})
     assert converted["gdn.47"].shapes == specs["gdn.47"].shapes
     assert specs["full.0"].page_size_bytes == 817152
 

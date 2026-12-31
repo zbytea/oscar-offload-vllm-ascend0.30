@@ -1,6 +1,6 @@
 # 纯 OSCAR 0.30.0 探索分支
 
-分支 `oscar-0.30.0-explore` 从 `origin/main` 的 `dff70c1` 开始，目标是 Qwen3.8-27B、TP4、PP1、BF16、MTP3、前缀缓存和可选 MemCache。保留纯 OSCAR 的统一请求路径。没有长度门限，也没有新增服务开关。关闭 OSCAR 仍使用原生服务。文末给出真机对照方法。下面的容量数字来自物理布局和 vLLM 0.30 规划器，吞吐、时延和任务精度仍待昇腾实测。
+分支 `oscar-0.30.0-explore` 从 `origin/main` 的 `dff70c1` 开始，目标是 Qwen3.8-27B、TP4、PP1、BF16、MTP3、前缀缓存和可选 MemCache。本文介绍全 OSCAR 路径。复现时请在 `--oscar-config` 中显式设置 `"mixed_length_threshold":null`。当前默认配方开启[混合路由](MIXED_LENGTH.md)，使用另一种页布局。关闭 OSCAR 仍使用原生服务。文末给出真机对照方法。下面的容量数字来自物理布局和 vLLM 0.30 规划器，吞吐、时延和任务精度仍待昇腾实测。
 
 ## 为什么先改存储
 
@@ -81,7 +81,7 @@ main 按 conv、SSM、padding 保留 30 + 384 + 384 KiB。FULL 使用一个 ID �
 pip install --no-build-isolation --no-deps -e .
 ```
 
-沿用 [README 的启动命令](../README.md#快速启动示例)。先检查日志。
+沿用 [README 的启动命令](../README.md#快速启动示例)并加上 `--oscar-config '{"mixed_length_threshold":null}'`。先检查日志。
 
 ```bash
 grep -E 'KV_LAYOUT|PREFIX_CHECKPOINT_FIX|KV_OFFLOAD_GEOMETRY|Available KV cache memory|KV cache size|Graph capturing finished|Running:|Prefix cache hit rate|Mean acceptance length|preempt|ERROR' server.log

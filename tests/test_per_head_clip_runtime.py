@@ -66,7 +66,8 @@ def test_reshape_binds_target_scalar_but_not_draft_scalar(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     spec = module.OscarFullAttentionSpec()
     spec.page_size_bytes, spec.head_size, spec.num_kv_heads = 128, 256, 1
-    spec.layout, spec.block_size, spec.compact_gdn = object(), 128, False
+    spec.layout, spec.block_size = object(), 128
+    spec.compact_gdn = spec.mixed_gdn = False
     names = ("model.layers.3.self_attn.attn", "mtp.layers.0.self_attn.attn")
     runner = NS(device="cpu", runner_only_attn_layers=set(), parallel_config=None,
                 _get_layer_kv_cache_specs=lambda _: dict.fromkeys(names, spec),

@@ -5,8 +5,8 @@ input_batch order before proposing; llm_base_proposer.py:1535-1666 retains that
 order with one token/request on later steps. Only this explicit mask permits
 padding. A slot/table error is never evidence that a live request was discarded.
 Copies occur in metadata construction, before eager execution or graph replay;
-fixed per-draft destinations preserve captured addresses. No device readback,
-block-table scan, KV data operation, or per-layer tensor work is introduced.
+fixed per-draft destinations preserve captured addresses. Native FIA also
+needs a CPU length list for the later BF16 drafts.
 
 #161: later cache slots use seq_len - rejected + draft_index - 1, independently
 of model RoPE coordinates. The first pass already materializes logical KV.
@@ -16,7 +16,9 @@ latest asynchronously reported target Trap has been uniquely attributed.
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass
+from functools import cached_property
 
 import torch
 
@@ -32,6 +34,25 @@ class _DraftScope:
     accepted_end: object = None
     invalid_counts: object = None
     native_corrects_lengths: bool = False
+    padded_verification: bool = False
+    scheduled_drafts: object = None
+
+    @cached_property
+    def cpu_rejections(self):
+        # The v0.30 async runner has already enqueued the current count copy
+        # before calling _propose. Its getter waits for that event. Consume
+        # it at most once per proposal, only when native FIA needs it.
+        runner = self.proposer.runner
+        if not self.scheduled_drafts or getattr(runner, "valid_sampled_token_count_event", None) is None:
+            return None
+        counts = runner._get_valid_sampled_token_count()
+        if len(counts) != self.requests:
+            return None
+        # Same request order and rejection formula as prepare_inputs_padded.
+        # A prefill row can have a long query and zero speculative tokens.
+        drafts = [len(self.scheduled_drafts.get(rid, ())) for rid in runner.input_batch.req_ids]
+        rejected = [n + 1 - valid if n else 0 for n, valid in zip(drafts, counts, strict=True)]
+        return torch.tensor(rejected, dtype=torch.int32, device="cpu")
 
 
 _scope = ContextVar("oscar_native_draft_discard", default=None)
@@ -39,7 +60,7 @@ _scope = ContextVar("oscar_native_draft_discard", default=None)
 
 @contextmanager
 def native_draft_scope(proposer, *, dummy=False, common=None, rejected_tokens=None,
-                       native_corrects_lengths=False):
+                       native_corrects_lengths=False, scheduler_output=None):
     """Keep each native proposal's mask/order within its synchronous call.
 
     The mask is the native fixed device buffer, not a cached derived mask.
@@ -73,12 +94,43 @@ def native_draft_scope(proposer, *, dummy=False, common=None, rejected_tokens=No
         qlen = starts[1:] - starts[:-1]
         invalid_counts = ((rejected < 0) | (rejected >= qlen) | (lens < qlen))
         accepted_end = lens.to(torch.int64) - rejected.to(torch.int64)
-    token = _scope.set(_DraftScope(proposer, mask, requests, dummy, accepted_end,
-                                   invalid_counts, native_corrects_lengths))
+    token = _scope.set(_DraftScope(
+        proposer, mask, requests, dummy, accepted_end, invalid_counts, native_corrects_lengths,
+        padded_verification=rejected_tokens is not None,
+        scheduled_drafts=getattr(scheduler_output, "scheduled_spec_decode_tokens", None)))
     try:
         yield
     finally:
         _scope.reset(token)
+
+
+def native_fia_draft_view(common, draft_index):
+    """Keep v0.30 native FIA's CPU read length aligned with the device writer."""
+    scope = _scope.get()
+    if (not draft_index or scope is None or scope.dummy or not scope.native_corrects_lengths
+            or not scope.padded_verification or getattr(scope.proposer, "parallel_drafting", False)):
+        return common
+    # _propose subtracts rejections only from seq_lens. Ascend's builder
+    # prefers the uncorrected CPU mirror. Leave the original intact because
+    # the proposer increments it again on the next iteration.
+    mirror = common._seq_lens_cpu
+    if mirror is None:
+        mirror = common.seq_lens_cpu
+    if mirror is None:
+        return common
+    view = copy(common)
+    rejected = scope.cpu_rejections
+    if rejected is None:
+        # Without an async count copy, let the pinned _select_seq_lens read
+        # the already corrected seq_lens, including the model-limit wrap.
+        view._seq_lens_cpu = view.seq_lens_cpu = None
+    else:
+        corrected = mirror.clone()
+        # Optimistic and accepted lengths can wrap at different iterations.
+        live = corrected[:scope.requests]
+        live.sub_(rejected).sub_(1).remainder_(scope.proposer.max_model_len).add_(1)
+        view._seq_lens_cpu = view.seq_lens_cpu = corrected
+    return view
 
 
 def later_draft_slot_copy(common, *, draft_index=None, capture=False, require_scope=False):
@@ -158,7 +210,8 @@ def later_draft_slot_copy(common, *, draft_index=None, capture=False, require_sc
                 scope.proposer._oscar_logical_slot_errors = errors
             errors[index] = live & bad
         result[:scope.requests].masked_fill_(scope.mask[:scope.requests], -1)
-        if not getattr(scope.proposer, "_oscar_discard_bridge_logged", False):
+        if (getattr(scope.proposer.runner, "tp_rank", 0) == 0
+                and not getattr(scope.proposer, "_oscar_discard_bridge_logged", False)):
             # Host-only execution evidence; the native mask stays on device.
             # Enqueue is not a claim that device execution has completed.
             print("[oscar] MTP_DISCARD_BRIDGE "

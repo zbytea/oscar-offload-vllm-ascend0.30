@@ -12,6 +12,7 @@ references until its request is freed. Never copy or manufacture GDN states.
 """
 
 from dataclasses import dataclass
+from functools import wraps
 from math import lcm
 
 
@@ -20,6 +21,15 @@ class PrefixCheckpointPolicy:
     alignment_tokens: int
     state_block_tokens: int
     full_lookup_blocks: tuple[tuple[int, bool], ...]
+
+    native_alignment: int | None = None
+
+    def for_request(self, request):
+        if self.native_alignment is None or not getattr(request, "_oscar_native", False):
+            return self
+        size = self.native_alignment
+        return PrefixCheckpointPolicy(size, self.state_block_tokens,
+                                      tuple((size, drop) for _, drop in self.full_lookup_blocks))
 
     def terminal_position(self, num_tokens: int) -> int:
         # KVCacheManager queries L-1 to recompute logits. Each EAGLE FULL
@@ -50,12 +60,56 @@ class PrefixCheckpointLeases:
         self.managers = tuple(m for m in coordinator.single_type_managers
                               if isinstance(m.kv_cache_spec, MambaSpec))
         self.blocks_by_request: dict[str, tuple] = {}
+        self._retired: set[str] = set()
+
+    def enable_pressure_reclaim(self):
+        """Yield optional anchors before a standalone allocation stalls.
+
+        In v0.30 both the full-input admission check and the current-step
+        allocation call this bound method immediately before reading free
+        capacity. No connector reservations or deferred frees on this path.
+        """
+        coord = self.coordinator
+        original = coord.get_num_blocks_to_allocate
+        pool = coord.block_pool
+
+        @wraps(original)
+        def required(*args, **kwargs):
+            count = original(*args, **kwargs)
+            if count and count <= pool.num_gpu_blocks and self.blocks_by_request:
+                deficit = count - pool.get_num_free_blocks()
+                if deficit > 0:
+                    hits = kwargs["new_computed_blocks"] if "new_computed_blocks" in kwargs else args[2]
+                    self._reclaim(deficit, hits)
+            return count
+
+        coord.get_num_blocks_to_allocate = required
+
+    def _reclaim(self, deficit, hits):
+        # Incoming hits are not touched yet. Do not change the eviction count
+        # that the native managers have just computed for them. A lease with
+        # ref_cnt == 1 has no remaining table/other lease owner. Freeing the
+        # lease returns it to native LRU with its prefix hash still intact.
+        if len(self.blocks_by_request) * len(self.managers) < deficit:
+            return
+        protected = {b.block_id for group in hits for b in group if not b.is_null}
+        victims = []
+        for rid, blocks in self.blocks_by_request.items():
+            if all(b.ref_cnt == 1 and b.block_id not in protected for b in blocks):
+                victims.append(rid)
+                deficit -= len(blocks)
+                if deficit <= 0:
+                    break
+        if deficit <= 0:
+            for rid in victims:
+                self.release(rid)
+                self._retired.add(rid)
 
     def observe(self, request, num_computed_tokens: int) -> None:
-        if request.request_id in self.blocks_by_request:
+        if request.request_id in self.blocks_by_request or request.request_id in self._retired:
             return
         # Output tokens and speculative lookahead must never move the anchor.
-        terminal = self.policy.terminal_position(request.num_prompt_tokens)
+        terminal = self.policy.for_request(request).terminal_position(request.num_prompt_tokens)
         if terminal == 0 or num_computed_tokens < terminal:
             return
         from vllm.v1.core.kv_cache_utils import (
@@ -86,6 +140,7 @@ class PrefixCheckpointLeases:
 
     def take(self, request_id: str) -> tuple:
         """Transfer our references to the immediate or deferred native free."""
+        self._retired.discard(request_id)
         return self.blocks_by_request.pop(request_id, ())
 
     def release(self, request_id: str) -> None:
@@ -94,6 +149,7 @@ class PrefixCheckpointLeases:
             self.coordinator.block_pool.free_blocks(blocks)
 
     def release_all(self) -> None:
+        self._retired.clear()
         for request_id in tuple(self.blocks_by_request):
             self.release(request_id)
 
@@ -136,7 +192,8 @@ def policy_for_scheduler(scheduler) -> PrefixCheckpointPolicy | None:
         raise ValueError("OSCAR scheduler and prefix lookup alignment disagree")
     if getattr(coordinator, "enable_partial_hash_hits", False):
         raise ValueError("OSCAR exact snapshots require prefix hits at joint physical page boundaries")
-    return PrefixCheckpointPolicy(alignment, lcm(*states), tuple(sorted(set(full))))
+    return PrefixCheckpointPolicy(alignment, lcm(*states), tuple(sorted(set(full))),
+                                  getattr(coordinator, "_oscar_native_apc_size", None))
 
 
 def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
@@ -153,7 +210,7 @@ def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
     No computation, cache registration, state copy or rollback is performed
     here: all remain in the native scheduler/manager/runner.
     """
-    policy = scheduler._oscar_prefix_checkpoint_policy
+    policy = scheduler._oscar_prefix_checkpoint_policy.for_request(request)
     computed = (request.num_computed_tokens + num_new_local_computed_tokens
                 + num_external_computed_tokens)
     prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)

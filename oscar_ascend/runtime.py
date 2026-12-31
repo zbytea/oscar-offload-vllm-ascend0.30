@@ -14,7 +14,7 @@ and fixed workspaces. #28/#77/#78: imported only after native initialization.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 import hashlib
 import json
@@ -24,6 +24,7 @@ import re
 import warnings
 from typing import Any
 
+from .integration.mixed_length import mixed_length_threshold
 from .integration.runtime_api import OscarReadinessError
 from .lifecycle import SnapshotLayout
 from .request_window_storage import RequestWindowLayout, FixedWindowMap, INVALID_TAG
@@ -327,6 +328,7 @@ class LayerState:
     attention_counters: Any = None
     compact: Any = None
     mtp_identity: bool = False
+    native_kv: Any = None
 
 
 @dataclass(frozen=True)
@@ -347,6 +349,14 @@ class AscendRuntimeProvider:
         self._request_windows = self.config.get("experimental_request_windows", False)
         if type(self._request_windows) is not bool:
             raise OscarReadinessError("experimental_request_windows must be an explicit boolean")
+        self.mixed_length_threshold = mixed_length_threshold(self.config)
+        self.mixed_length = self.mixed_length_threshold is not None
+        if self.mixed_length and self._request_windows:
+            raise OscarReadinessError("mixed_length requires physical snapshots")
+        self.mixed_partitions = {}
+        self.mixed_routes = {}
+        self.mixed_batch = None
+        self.capture_route = None
         self._history_token_capacity = self.config.get("history_token_capacity")
         if self._history_token_capacity is not None and (
                 type(self._history_token_capacity) is not int or self._history_token_capacity <= 0):
@@ -509,6 +519,9 @@ class AscendRuntimeProvider:
             from .ops.cv_dispatch import OFFICIAL_CV_OPS
             from .attention_options import writer_selection
             require_capabilities({writer_selection(self.config)})
+            if self.mixed_length:
+                require_capabilities({"prepare_mixed_attention_tasks_out",
+                                      "attention_cv_mixed_decode_out", "copy_validate_mixed_out"})
             require_capabilities(OFFICIAL_CV_OPS | {"prepare_official_attention_tasks_out", "copy_validate_current_out"})
         if self.config.get("experimental_aligned_math", False):
             from .ops.cv_dispatch import ALIGNED_CV_OPS
@@ -778,7 +791,8 @@ class AscendRuntimeProvider:
                 and (self.config["sink_tokens"], self.config["recent_tokens"],
                      self.config.get("speculative_config", {}).get("num_speculative_tokens")) == (64, 256, 3)):
             from .integration.specs import compact_gdn_specs
-            converted = compact_gdn_specs(converted, runner.vllm_config)
+            converted = compact_gdn_specs(converted, runner.vllm_config,
+                                          mixed=getattr(self, "mixed_length", False))
         # Validate precise snapshot geometry before the scheduler budgets its
         # pool. A page advertised as compressed must also preserve its window.
         from .integration.specs import OscarFullAttentionSpec
@@ -974,7 +988,7 @@ class AscendRuntimeProvider:
                 packed = packed_view(byte_raw, blocks, spec.layout, placement)
                 snapshots = self._snapshot_layout(spec, placement)
                 wk, wv, tags = snapshots.views(byte_raw, blocks)
-                tags.fill_(INVALID_TAG if placement else -1)
+                tags.fill_(INVALID_TAG if placement or spec.mixed_gdn else -1)
                 window_map = window_status = None
             workspace = self.ensure_workspace(heads, spec.num_kv_heads, spec.head_size, runner.device)
             if workspace.geometry.tokens < token_capacity:
@@ -999,6 +1013,10 @@ class AscendRuntimeProvider:
                                           self._attention_counters(name), placement,
                                           bool(self.config.get("experimental_official_math", False)
                                                and canonical_rotation_name(name) is None))
+            if getattr(self, "mixed_length", False):
+                from .integration.mixed_length import native_views
+                state = self.layers[name]
+                self.layers[name] = replace(state, native_kv=native_views(state))
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,

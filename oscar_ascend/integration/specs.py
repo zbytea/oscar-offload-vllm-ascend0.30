@@ -34,9 +34,15 @@ class OscarFullAttentionSpec(FullAttentionSpec):
     request_window_storage: bool = False
     metadata_bytes: int = 2
     compact_gdn: bool = False
+    mixed_gdn: bool = False
 
     def __post_init__(self):
         super().__post_init__()
+        if self.mixed_gdn and (self.compact_gdn or self.request_window_storage or
+                               self.conv_bytes != 0 or self.ssm_bytes != 393216 or
+                               self.native_page_size_bytes != 2 * self.ssm_bytes or
+                               self.num_kv_heads != 1 or self.head_size != 256 or self.metadata_bytes != 4):
+            raise ValueError("mixed TP4 pages require two native 384 KiB slabs")
         if type(self.request_window_storage) is not bool:
             raise ValueError("request_window_storage must be boolean")
         if self.sliding_window is not None or self.attention_chunk_size is not None:
@@ -57,7 +63,7 @@ class OscarFullAttentionSpec(FullAttentionSpec):
         native = HybridPageLayout(
             SlotLayout(self.head_size, self.head_size_v, self.num_kv_heads, self.metadata_bytes),
             self.conv_bytes, self.ssm_bytes, self.native_mamba_block_size, self.kernel_block_size,
-            self.native_page_size_bytes, self.native_mamba_cache_mode, self.compact_gdn)
+            self.native_page_size_bytes, self.native_mamba_cache_mode, self.compact_gdn, self.mixed_gdn)
         return DualRegionPageLayout(native) if self.request_window_storage else native
 
     @property
@@ -110,14 +116,14 @@ def register_oscar_spec() -> None:
         uniform_type_base_spec=OscarFullAttentionSpec)
 
 
-def compact_gdn_specs(specs, config):
-    """Budget four FULL lanes per six GDN states before vLLM computes the shared block count.
+def compact_gdn_specs(specs, config, *, mixed=False):
+    """Choose the per-layer budget before vLLM computes the shared block count.
 
     The OSCAR store exports per-layer views, so its wire format is independent
     of local group membership. Other connectors retain the native layout.
     """
     import torch
-    from .compact_gdn import PAGE
+    from .compact_gdn import PAGE, MIXED_PAGE
 
     parallel = config.parallel_config
     if (parallel.tensor_parallel_size != 4 or parallel.pipeline_parallel_size != 1
@@ -145,9 +151,14 @@ def compact_gdn_specs(specs, config):
             or kv.conv_bytes != 30720 or kv.ssm_bytes != 393216
             or kv.layout.native_padding_bytes != kv.ssm_bytes):
         return specs
+    # Mixed needs both complete native K/V slabs. A GDN allocation can
+    # reuse a different FULL layer for its conv, so no leading conv is needed.
+    page = MIXED_PAGE if mixed else PAGE
     return {
-        name: (replace(spec, native_page_size_bytes=PAGE, page_size_padded=PAGE, compact_gdn=True)
-               if isinstance(spec, OscarFullAttentionSpec) else replace(spec, page_size_padded=PAGE))
+        name: (replace(spec, native_page_size_bytes=page, page_size_padded=page,
+                       conv_bytes=0 if mixed else spec.conv_bytes,
+                       compact_gdn=not mixed, mixed_gdn=mixed)
+               if isinstance(spec, OscarFullAttentionSpec) else replace(spec, page_size_padded=page))
         for name, spec in specs.items()
     }
 

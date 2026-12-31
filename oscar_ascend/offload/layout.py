@@ -288,6 +288,16 @@ def export_layer_cache(layer_name: str, native_cache: Any, *, state: Any | None 
                     or start < offset or start + (state.num_blocks - 1) * stride + component.page_bytes > raw_end
                     or component.storage_offset != start or component.page_stride_bytes != stride):
                 raise ValueError(f"{layer_name}/{component.name}: physical snapshot byte layout differs")
+        if getattr(state, "native_kv", None) is not None:
+            from ..integration.mixed_length import Geometry, native_views
+            aliases = native_views(state)
+            if len(state.native_kv) != 2 or any(not _same_view(a, b) for a, b in zip(aliases, state.native_kv)):
+                raise ValueError(f"{layer_name}: physical native BF16 layout differs")
+            # Include the BF16 wire layout in the all-rank namespace. Neither
+            # local allocation size nor the routing threshold belongs here.
+            geo = Geometry.from_spec(spec)
+            metadata.update(native_block_size=geo.tokens, native_kernel_stride=geo.stride,
+                            native_kernel_shape=list(aliases[0].shape[1:]))
     return LayerCacheExport(layer_name, family, block, components, native_cache, metadata)
 
 
@@ -316,7 +326,7 @@ def _exports(exports: Mapping[str, LayerCacheExport] | Iterable[LayerCacheExport
 
 
 def registration_regions(exports: Mapping[str, LayerCacheExport] | Iterable[LayerCacheExport], *,
-                         alignment: int = 2 * 1024 * 1024
+                         alignment: int = 2 * 1024 * 1024, raw_owners=()
                          ) -> tuple[StorageRegion, ...]:
     """Merge actual spans per owner and align within its allocated storage.
 
@@ -337,6 +347,14 @@ def registration_regions(exports: Mapping[str, LayerCacheExport] | Iterable[Laye
                     raise ValueError("aliased storage owners disagree on allocation size")
                 start, end = min(start, old_start), max(end, old_end)
             owners[component.storage_ptr] = (start, end, component.storage_nbytes)
+    # BF16 aliases can include the tail beyond the last INT2 snapshot.
+    for raw in raw_owners:
+        storage = raw.untyped_storage()
+        base = storage.data_ptr()
+        start, end, size = owners[base]
+        if not raw.is_contiguous() or size != storage.nbytes():
+            raise ValueError("invalid native registration owner")
+        owners[base] = (min(start, raw.data_ptr()), max(end, raw.data_ptr() + raw.nbytes), size)
     result = []
     for base, (start, end, size) in sorted(owners.items()):
         aligned = start // alignment * alignment

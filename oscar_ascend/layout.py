@@ -104,9 +104,15 @@ class HybridPageLayout:
     native_page_size_bytes: int | None = None
     native_mamba_cache_mode: str = "align"
     compact_gdn: bool = False
+    mixed_gdn: bool = False
 
     def __post_init__(self) -> None:
         for name in ("conv_bytes", "ssm_bytes", "native_mamba_block_size", "kernel_block_size"):
+            if name == "conv_bytes" and self.mixed_gdn:
+                if (self.compact_gdn or type(self.conv_bytes) is not int or self.conv_bytes != 0
+                        or self.ssm_bytes != 393216 or self.native_page_size_bytes != 786432):
+                    raise ValueError("mixed GDN uses two 384 KiB slabs with no FULL conv prefix")
+                continue
             _positive(name, getattr(self, name))
         if self.native_mamba_cache_mode not in {"none", "align", "all"}:
             raise ValueError(f"unsupported native Mamba cache mode: {self.native_mamba_cache_mode!r}")
@@ -178,6 +184,8 @@ class HybridPageLayout:
         self._check_page(num_blocks, physical_block)
         if self.compact_gdn:
             raise ValueError("compact GDN needs the layer's quartet placement")
+        if self.mixed_gdn:
+            raise ValueError("mixed GDN conv is stored in a different FULL owner")
         start = physical_block * self.conv_bytes
         return start, start + self.conv_bytes
 

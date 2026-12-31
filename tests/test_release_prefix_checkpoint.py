@@ -10,7 +10,7 @@ from oscar_ascend import plugin
 from oscar_ascend.integration import prefix_checkpoint, serving_stats
 from oscar_ascend.integration.prefix_checkpoint import (
     PrefixCheckpointLeases, PrefixCheckpointPolicy, policy_for_scheduler)
-from test_runtime_native import definitions
+from test_runtime_native import definitions, native_specs
 
 SCHEDULER = "references/vllm-v0.30.0/vllm/v1/core/sched/scheduler.py"
 ASCEND_PATCHES = "references/vllm-ascend-v0.30.0/vllm_ascend/patch/platform"
@@ -167,7 +167,7 @@ def test_joint_checkpoint_respects_native_shared_prefix_stop(monkeypatch):
         plugin.unregister()
 
 
-def test_checkpoint_references_released_at_native_fence(monkeypatch):
+def test_checkpoint_references_released_at_native_fence(monkeypatch, native_specs):
     native = definitions(SCHEDULER, "release_deferred_free", set(), {}, monkeypatch,
                          methods=[("Scheduler", "_drain_deferred_frees")])
     freed = []
@@ -183,9 +183,10 @@ def test_checkpoint_references_released_at_native_fence(monkeypatch):
         def pop_blocks_for_free(self, request_id):
             return [10, 20]
 
-    leases = object.__new__(PrefixCheckpointLeases)
-    leases.blocks_by_request = {"A": (30,)}
     coordinator = Coordinator()
+    coordinator.single_type_managers = ()
+    leases = PrefixCheckpointLeases(coordinator, PrefixCheckpointPolicy(2304, 768, ((2304, False),)))
+    leases.blocks_by_request["A"] = (30,)
     coordinator._oscar_prefix_checkpoint_leases = leases
     plugin._patch_prefix_checkpoint_coordinator(Coordinator)
     try:

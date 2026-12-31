@@ -4,7 +4,7 @@
 
 ## 1. 验证冷、热请求
 
-用现有服务启动命令，保留 `--enable-prefix-caching` 并增加 vLLM 自带的 `--enable-prompt-tokens-details`。先用 DP1、无卸载、无其他流量的实例，固定权重、旋转矩阵、MTP 和解码参数。下例假设服务实际使用 `--max-num-batched-tokens 16384`，把 `MODEL` 换成服务的模型名。需要鉴权时由环境变量 `OSCAR_PROBE_API_KEY` 提供密钥。
+在 explore 上复现纯 OSCAR 时，用 `--enable-oscar` 并在 `--oscar-config` 内设置 `"mixed_length_threshold":null`。否则短供体可能分配到 BF16 路由，无法给较长的 INT2 请求提供前缀。保留 `--enable-prefix-caching` 并增加 vLLM 自带的 `--enable-prompt-tokens-details`。先用 DP1、无卸载、无其他流量的实例，固定权重、旋转矩阵、MTP 和解码参数。下例假设服务实际使用 `--max-num-batched-tokens 16384`，把 `MODEL` 换成服务的模型名。需要鉴权时由环境变量 `OSCAR_PROBE_API_KEY` 提供密钥。
 
 ```sh
 python tools/verify_oscar_paths.py record \

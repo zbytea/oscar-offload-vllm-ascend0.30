@@ -182,7 +182,7 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
         k_clip, float(config.get("v_clip_ratio", .92)), *extra)
 
 
-def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
+def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None, native_mask=None):
     """Consume the sole post-merge BF16 round without another tensor copy.
 
     Archive #145/#164 and D.4: the inverse and its validation still run in the
@@ -205,6 +205,13 @@ def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
         inverse = rounded
     else:
         _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)
+    if native_mask is not None:
+        # Native values are already in the unrotated basis. Select them
+        # while validating the final rows, with no output-sized scratch.
+        ops.copy_validate_mixed_out(inverse, rounded, native_mask, lse.view(n, h, 1),
+                                    output.view(n, h, dim), workspace.final_lse[:n],
+                                    workspace.final_status[:n])
+        return
     ops.copy_validate_current_out(inverse, lse.view(n, h, 1), output.view(n, h, dim),
                                   workspace.final_lse[:n], workspace.final_status[:n])
 

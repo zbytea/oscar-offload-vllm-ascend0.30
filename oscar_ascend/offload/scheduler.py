@@ -55,6 +55,7 @@ class RequestSnapshot:
     # A private swap can include interior pages from a packed_v2 PC load.
     # Remember logical positions before their physical IDs can be recycled.
     missing_recent: tuple[tuple[int, int], ...] = ()
+    native: bool = False
 
     @property
     def identity(self) -> tuple[str, int, int, int]:
@@ -139,7 +140,12 @@ class PrefixWindowGuard:
 
     def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
         result = self.native_lookup(block_hashes, max_cache_hit_length)
-        if not self.missing:
+        # The mixed scheduler binds native FULL specs for the duration of a
+        # BF16 lookup. Every such page is exact, and its token width differs
+        # from the OSCAR width recorded at guard installation.
+        if not self.missing or any(
+                not hasattr(self.coordinator.single_type_managers[gid].kv_cache_spec, "storage_block_size")
+                for gid, _ in self.full):
             return result
         blocks, hit, uncached = result
         longest = hit + uncached
@@ -169,6 +175,8 @@ class PrefixWindowGuard:
     def restoring(self, plan, snapshot):
         from .plans import first_load_page
 
+        if plan.native:
+            return
         pages = []
         for gid, width in self.full:
             first = first_load_page(plan, width)
@@ -269,11 +277,13 @@ class OffloadSchedulerState:
         mode = self.scheduler.cache_config.mamba_cache_mode
         if mode not in ("none", "align"):
             raise OffloadLifecycleError(f"unsupported native Mamba mode {mode!r}")
+        native = getattr(request, "_oscar_native", False)
         snapshot = RequestSnapshot(
             request.request_id, record.generation, record.version, self.epoch,
             blocks, int(request.num_computed_tokens), int(request.num_prompt_tokens),
             len(tokens), token_digest(tokens), mode,
-            self.window_guard.snapshot(blocks) if self.window_guard else (),
+            missing_recent=self.window_guard.snapshot(blocks) if self.window_guard and not native else (),
+            native=native,
         )
         self._release_snapshot(record)
         record.snapshot = snapshot
@@ -329,6 +339,8 @@ class OffloadSchedulerState:
         if record is None or record.request is not request or record.snapshot is None:
             return None
         snapshot = record.snapshot
+        if snapshot.native != getattr(request, "_oscar_native", False):
+            raise OffloadLifecycleError("private restore changed KV format")
         if record.pending_steps or len(record.acknowledgements) != self.world_size:
             return None, False
         tokens = request.all_token_ids

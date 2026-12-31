@@ -1,12 +1,17 @@
 """Translate v0.30 layer-outer descriptors into grouped OSCAR byte views.
 
-A block ID belongs to one group. Four FULL lanes share a pair of slabs.
-Each slab also fits three complete GDN states at this same block ID.
+A block ID belongs to one group. Pure OSCAR packs four FULL layers into
+a pair of slabs. Mixed keeps native K and V dense and moves the GDN
+convolutions into two of the 34 slabs on a recurrent block ID.
 """
 
 from dataclasses import dataclass, replace
 
 from .runtime_api import OscarReadinessError
+
+
+def _grouped(spec):
+    return getattr(spec, "compact_gdn", False) or getattr(spec, "mixed_gdn", False)
 
 
 def _validate(config):
@@ -19,7 +24,7 @@ def _validate(config):
         raise OscarReadinessError("compact GDN requires the four native v0.30 group descriptors")
     full, *states = groups
     spec = full.kv_cache_spec
-    if (not isinstance(spec, OscarFullAttentionSpec) or not getattr(spec, "compact_gdn", False)
+    if (not isinstance(spec, OscarFullAttentionSpec) or not _grouped(spec)
             or len(full.layer_names) != 17 or spec.metadata_block_view
             or any(g.host_resident for g in groups)):
         raise OscarReadinessError("compact GDN requires one physical 17-layer FULL group on device")
@@ -31,8 +36,8 @@ def _validate(config):
             or any(len(g.layer_names) != 16 or replace(g, layer_names=first.layer_names) != first
                    for g in states)):
         raise OscarReadinessError("compact GDN requires three equivalent 16-layer state groups")
-    page = spec.page_size_bytes
-    if (gdn.page_size_bytes != page or gdn.real_page_size_bytes != STATE or page != PAGE
+    page = MIXED_PAGE if spec.mixed_gdn else PAGE
+    if (gdn.page_size_bytes != page or gdn.real_page_size_bytes != STATE or spec.page_size_bytes != page
             or gdn.block_size != spec.native_mamba_block_size
             or gdn.mamba_cache_mode != spec.native_mamba_cache_mode):
         raise OscarReadinessError("compact GDN recurrent state geometry differs from the FULL page")
@@ -52,7 +57,7 @@ def _validate(config):
 
 def regroup(configs):
     """Return a common two-group GDN assignment for all participating workers."""
-    if not any(getattr(group.kv_cache_spec, "compact_gdn", False)
+    if not any(_grouped(group.kv_cache_spec)
                for config in configs for group in config.kv_cache_groups):
         return configs
 
@@ -81,7 +86,9 @@ def regroup(configs):
 PACKED = 2304 * 144
 WINDOW = 326 * 1024  # 323 * (K256 + V256 BF16 + int64 tag), rounded up to 2 KiB
 PAGE = PACKED + WINDOW
-STATE = 30720 + 393216
+CONV, SSM = 30720, 393216
+STATE = CONV + SSM
+MIXED_PAGE = 2 * SSM
 INVALID_TAG = -(1 << 63)  # also four finite BF16 zeros when aliased as a GDN state
 
 
@@ -120,7 +127,7 @@ def _validate_worker(config):
 
 
 def allocate_views(config, specs, allocate):
-    """One backing, four quartets and one standalone FULL lane.
+    """Build a single backing and return its layer and physical copy views.
 
     Copy-on-write must copy each slab once, including unused bytes, independent
     of the type assigned to an ID. The two slabs have different row strides.
@@ -129,6 +136,8 @@ def allocate_views(config, specs, allocate):
     if {name: g.kv_cache_spec for g in config.kv_cache_groups for name in g.layer_names} != specs:
         raise OscarReadinessError("compact GDN worker and planner specs differ")
     n = config.num_blocks
+    if config.kv_cache_groups[0].kv_cache_spec.mixed_gdn:
+        return _mixed_views(config, allocate)
     size = 17 * n * PAGE
     backing = allocate(size)
     if backing.element_size() != 1 or backing.shape != (size,) or backing.stride() != (1,):
@@ -154,6 +163,8 @@ def state_views(config, raw):
     The native MTP state-copy kernel uses data_ptr + block_id * stride(0)
     and copies one dense row (or the accepted suffix of the SD convolution).
     """
+    if config.kv_cache_groups[0].kv_cache_spec.mixed_gdn:
+        return _mixed_states(config, raw)
     n = config.num_blocks
     result = {}
     for group in config.kv_cache_groups[1:]:
@@ -183,3 +194,50 @@ def packed_geometry(state):
     if placement is not None:
         return placement.packed_offset, placement.packed_stride
     return state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes
+
+
+def _mixed_views(config, allocate):
+    """One physical ID maps to the same row of 34 contiguous BF16 slabs.
+
+    Each FULL owns [K[N], V[N]]. INT2 uses these as [packed[N], window[N]].
+    On a recurrent ID the first 24 slabs hold SSM, the next two hold conv.
+    Each GDN group owns its own IDs, so both groups can use the same offsets.
+    """
+    n = config.num_blocks
+    full, *groups = config.kv_cache_groups
+    size = 17 * n * MIXED_PAGE
+    backing = allocate(size)
+    if backing.element_size() != 1 or backing.shape != (size,) or backing.stride() != (1,):
+        raise OscarReadinessError("mixed GDN requires exactly one contiguous byte allocation")
+    raw = {name: backing.narrow(0, i * n * MIXED_PAGE, n * MIXED_PAGE)
+           for i, name in enumerate(full.layer_names)}
+    # Map the opaque recurrent entry to its SSM owner. The actual SD conv
+    # address is resolved separately in _mixed_states at bind time.
+    for group in groups:
+        for i, name in enumerate(group.layer_names):
+            raw[name] = raw[full.layer_names[i // 2]]
+    # Each native copy/clear must operate on a single page ID in each slab.
+    return raw, list(backing.view(34, n, SSM).unbind(0))
+
+
+def _mixed_states(config, raw):
+    n = config.num_blocks
+    full, *groups = config.kv_cache_groups
+    conv_owner = raw[full.layer_names[12]].view(2, n, SSM)
+    states = {}
+    for group in groups:
+        spec = group.kv_cache_spec
+        for i, name in enumerate(group.layer_names):
+            side, slot = divmod(i, 12)
+            conv = conv_owner[side].narrow(1, slot * CONV, CONV)
+            ssm = raw[name].view(2, n, SSM)[i % 2]
+            pair = []
+            for rows, dtype, shape in zip((conv, ssm), spec.dtypes, spec.shapes, strict=True):
+                view = rows.view(dtype).view(n, *shape)
+                # A one-page profiling pool can otherwise collapse stride(0).
+                view = view.as_strided(view.shape, (SSM // view.element_size(), *view.stride()[1:]))
+                if not view[0].is_contiguous():
+                    raise OscarReadinessError(f"{name}: mixed GDN requires dense per-page state")
+                pair.append(view)
+            states[name] = tuple(pair)
+    return states

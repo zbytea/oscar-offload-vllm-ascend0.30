@@ -80,7 +80,10 @@ def test_worker_identity_survives_dense_dp_reset(replica, monkeypatch, capsys, d
                                     kv_transfer_config=object() if offload else None)
             assert runner.load_model("initial") == "initial"
             assert runner.load_model("reload") == "reload"
-            assert capsys.readouterr().out.splitlines() == [
+            lines = capsys.readouterr().out.splitlines()
+            if rank == 0:
+                assert lines.pop().startswith("[oscar] MIXED_CONFIG ")
+            assert lines == [
                 f"[oscar] WORKER_TOPOLOGY dp_index={index} dp_size={dp} tp_rank={rank} "
                 f"tp_size={tp} device={runner.device} offload={'on' if offload else 'off'}"]
 
