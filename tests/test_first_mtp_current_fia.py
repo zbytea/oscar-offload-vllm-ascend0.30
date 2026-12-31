@@ -3,7 +3,6 @@
 Pinned native input shift executes on CPU. FP32 mathematical decomposition is
 independently checked here; native FIA precision/graph/model evidence is absent.
 """
-from dataclasses import replace
 from types import MethodType, SimpleNamespace
 import sys
 
@@ -16,6 +15,7 @@ from oscar_ascend.integration.metadata import from_common
 from oscar_ascend.ops.reference import attention, encode_kv, decode_kv
 from test_current_attention import AscendAttentionState
 from test_first_draft_current_only import builder as base_builder, config, common, NoCPUReads
+from reference_paths import ASCEND, VLLM
 from test_runtime_native import definitions
 
 
@@ -60,10 +60,10 @@ def test_disabled_flag_and_index_zero_alone_do_not_read_cpu(monkeypatch):
 @pytest.mark.parametrize("rejected",range(4))
 @pytest.mark.parametrize("mrope",[False,True])
 def test_native_shift_preserves_source2_set_and_three_source_attention(monkeypatch,rejected,mrope):
-    native=definitions("references/vllm-ascend/vllm_ascend/spec_decode/llm_base_proposer.py",
+    native=definitions(ASCEND + "spec_decode/llm_base_proposer.py",
         "native_first_current_partial",set(),{"torch":torch},monkeypatch,
         methods=[("AscendSpecDecodeBaseProposer","set_inputs_first_pass")])
-    native_pos=definitions("references/vllm/vllm/v1/spec_decode/llm_base_proposer.py",
+    native_pos=definitions(VLLM + "v1/spec_decode/llm_base_proposer.py",
         "native_first_current_partial_positions",set(),{"torch":torch},monkeypatch,
         methods=[("SpecDecodeBaseProposer","_set_positions")])
     starts=(0,4,11);contexts=(511,769);n=11;dim=64;heads=6
@@ -72,9 +72,9 @@ def test_native_shift_preserves_source2_set_and_three_source_attention(monkeypat
     cm.positions=torch.tensor(list(range(511,515))+list(range(769,776)))
     positions=torch.stack((cm.positions,cm.positions+1000,cm.positions+2000)) if mrope else cm.positions
     hidden=torch.randn(n,heads*dim,generator=torch.Generator().manual_seed(42))
-    proposer=SimpleNamespace(needs_extra_input_slots=False,runner=SimpleNamespace(pcp_manager=None),
+    proposer=SimpleNamespace(needs_extra_input_slots=False,runner=SimpleNamespace(dcp_manager=None),
         input_ids=torch.empty(n,dtype=torch.int64),hidden_states=torch.empty_like(hidden),
-        uses_mrope=mrope,uses_xdrope_dim=0,draft_uses_xdrope_dim=0,
+        uses_mrope=mrope,
         positions=torch.empty(n,dtype=torch.int64),mrope_positions=torch.empty(3,n,dtype=torch.int64),
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(uses_mrope=mrope)))
     proposer._set_positions=MethodType(native_pos._set_positions,proposer)
@@ -127,7 +127,7 @@ def test_unexpected_internal_slot_hole_is_still_an_error():
 
 
 def test_native_unpadded_first_view_excludes_graph_padding_request(monkeypatch):
-    native=definitions("references/vllm-ascend/vllm_ascend/attention/utils.py",
+    native=definitions(ASCEND + "attention/utils.py",
         "native_unpadded_first_partial",set(),{"AscendCommonAttentionMetadata":SimpleNamespace},monkeypatch,
         methods=[("AscendCommonAttentionMetadata","unpadded")])
     cm=common();cm.query_start_loc=torch.tensor([0,4,11,16],dtype=torch.int32)
@@ -137,11 +137,19 @@ def test_native_unpadded_first_view_excludes_graph_padding_request(monkeypatch):
     cm.seq_lens_cpu_upper_bound=cm.seq_lens.clone();cm.block_table_tensor=torch.zeros(3,8,dtype=torch.int32)
     cm.actual_seq_lengths_q=[4,11,16];cm.decode_token_per_req=4
     for name in ("seq_lens_cpu","num_computed_tokens_cpu","positions","positions_cpu",
-                 "prefill_context_parallel_metadata","_seq_lens_cpu","_num_computed_tokens_cpu",
+                 "context_parallel_metadata","_seq_lens_cpu","_num_computed_tokens_cpu",
                  "dcp_local_seq_lens","dcp_local_seq_lens_cpu","is_prefilling","encoder_seq_lens",
-                 "encoder_seq_lens_cpu","logits_indices_padded","num_logits_indices"):
+                 "encoder_seq_lens_cpu","logits_indices_padded","num_logits_indices",
+                 "copy_sfa_draft_index", "req_topk_buffer_slots", "req_topk_buffer_active"):
         setattr(cm,name,None)
+    cm.offload_dummy=False
+    cm.req_ids_tensor=torch.tensor([13,27,-1])
+    cm.token_to_req=torch.tensor([0]*4+[1]*7+[2]*5)
+    cm._seq_lens_cpu=cm.seq_lens.clone()
     live=native.unpadded(cm,11,2)
+    assert live.req_ids_tensor.tolist()==[13,27]
+    assert live.token_to_req.tolist()==[0]*4+[1]*7
+    assert live._seq_lens_cpu.tolist()==[515,776]
     assert live.query_start_loc_cpu.tolist()==[0,4,11] and live.num_actual_tokens==11
     assert live.slot_mapping is cm.slot_mapping and live.num_input_tokens==16
     meta=from_common(live,is_draft=True,first_draft_current_fia=True)

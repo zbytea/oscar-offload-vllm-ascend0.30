@@ -55,7 +55,8 @@ def test_native_parent_gets_total_step_budget_and_state_is_restored(historical):
     req=S(num_computed_tokens=16384 if historical else 65100,num_prompt_tokens=65100,
           num_tokens=65100 if historical else 65101)
     class Parent:
-        def schedule(self):
+        def schedule(self, throttle_prefills=False):
+            assert throttle_prefills is True
             assert self.max_num_scheduled_tokens==(16896 if historical else 66048)
             assert self.scheduler_config.whole_limit==65536
             assert self.scheduler_config.long_prefill_token_threshold==16384
@@ -64,7 +65,7 @@ def test_native_parent_gets_total_step_budget_and_state_is_restored(historical):
     obj=cls.__new__(cls);obj.scheduler_config=original;obj.max_num_scheduled_tokens=66048
     obj.max_num_running_reqs=128;obj.num_spec_tokens=3;obj.running=[req]
     obj._oscar_history_capacity=16896
-    with pytest.raises(RuntimeError,match='native allocation failure'):obj.schedule()
+    with pytest.raises(RuntimeError,match='native allocation failure'):obj.schedule(True)
     assert obj.scheduler_config is original and obj.max_num_scheduled_tokens==66048
 
 

@@ -2,7 +2,7 @@
 
 Archive #70-73 and startup D.4: distinguish 725ms host prepare from 6500ms
 NPU dequant, 18.7ms FIA and 209ms stores. Host launch time is never device time.
-Native precedent: references/vllm-ascend/vllm_ascend/profiler/torch_npu_profiler.py.
+Native precedent: references/vllm-ascend-v0.30.0/vllm_ascend/profiler/torch_npu_profiler.py.
 Archive #51/#68/#129: separate submitted work from completed device phases.
 """
 from __future__ import annotations

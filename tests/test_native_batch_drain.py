@@ -4,35 +4,34 @@ Execute pinned native padding and MTP update methods unchanged on CPU.
 These tests establish metadata/address contracts, not NPU graph replay or
 attribution of the user's asynchronous stable-service error.
 """
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from oscar_ascend.integration.compact_later_mtp import _compact_call, should_compact_rows
-from oscar_ascend.integration.draft_discard import native_draft_scope
 from oscar_ascend.integration.metadata import GraphMetadataBindings, from_common
 from test_compact_later_mtp import FLAGS, _case
 from test_first_draft_current_only import builder as make_builder
 from test_first_draft_padded_native import Common
 from test_later_draft_slots import _prepare_status
-from test_native_discard_pipeline import _native
+from test_native_discard_pipeline import _Buffer, _later_drafts, _native
+from reference_paths import ASCEND
 from test_runtime_native import definitions
 
 
 def test_native_uniform_graph_padding_drains_in_same_fixed_buffers(monkeypatch):
     modes = SimpleNamespace(FULL=object(), FULL_AND_PIECEWISE=object())
     native = definitions(
-        "references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py",
+        ASCEND + "worker/model_runner_v1.py",
         "native_drain_padding", set(),
-        {"CUDAGraphMode": modes,
-         "copy_snapshot_to_gpu": lambda buf: buf.gpu.copy_(buf.np)}, monkeypatch,
+        {"CUDAGraphMode": modes}, monkeypatch,
         methods=[("NPUModelRunner", "_pad_query_start_loc_for_fia")])
-    starts = SimpleNamespace(np=torch.zeros(34, dtype=torch.int32),
-                             gpu=torch.zeros(34, dtype=torch.int32))
+    starts = _Buffer(torch.zeros(34, dtype=torch.int32))
     runner = SimpleNamespace(uniform_decode_query_len=4,
         compilation_config=SimpleNamespace(cudagraph_mode=modes.FULL_AND_PIECEWISE),
-        arange_np=torch.arange(34, dtype=torch.int32))
+        arange_np=np.arange(34, dtype=np.int32))
     lengths = torch.zeros(32, dtype=torch.int32)
     table = torch.zeros(32, 264, dtype=torch.int32)
     slots = torch.full((128,), -1, dtype=torch.int64)
@@ -45,7 +44,7 @@ def test_native_uniform_graph_padding_drains_in_same_fixed_buffers(monkeypatch):
     for size in (32, 12, 1):
         # Native _prepare_inputs publishes the active prefix; the real native
         # padding method below must replace stale larger-batch qstart tails.
-        starts.np[:size + 1] = torch.arange(size + 1, dtype=torch.int32) * 4
+        starts.np[:size + 1] = np.arange(size + 1, dtype=np.int32) * 4
         padded = native._pad_query_start_loc_for_fia(
             runner, starts, 128, 32, size, modes.FULL, 32)
         assert padded == 32
@@ -70,17 +69,16 @@ def test_native_later_draft_drain_refreshes_tail_and_compact_rows(monkeypatch, i
     native, states, modes = _native(monkeypatch)
     builder = make_builder(monkeypatch)
     model, context, values, public_call, seen = _case(monkeypatch)
-    runner = SimpleNamespace(pcp_manager=None,
+    runner = SimpleNamespace(dcp_manager=None,
         discard_request_mask=SimpleNamespace(gpu=torch.ones(32, dtype=torch.bool)),
         attn_state=states.SpecDecoding, decode_token_per_req=4)
     proposer = SimpleNamespace(runner=runner, pcp_size=1, dcp_size=1, method="mtp",
         arange=torch.arange(input_capacity, dtype=torch.int32),
-        token_arange_np=torch.arange(input_capacity, dtype=torch.int32), uses_mrope=True,
+        token_arange_np=np.arange(input_capacity, dtype=np.int32), uses_mrope=True,
         has_gdn=True, kernel_block_size=128, max_model_len=262144, use_compress=False,
         slot_mapping_group=[torch.full((input_capacity,), -1, dtype=torch.int32) for _ in range(3)],
         seq_lens_group=[torch.zeros(32, dtype=torch.int32) for _ in range(3)],
         query_start_loc_group=[torch.zeros(34, dtype=torch.int32) for _ in range(3)])
-    proposer.shallow_copy_metadata = MethodType(native.shallow_copy_metadata, proposer)
     group = SimpleNamespace(get_metadata_builder=lambda: builder)
     addresses = {}
     for size in (32, 12, 1):
@@ -121,13 +119,14 @@ def test_native_later_draft_drain_refreshes_tail_and_compact_rows(monkeypatch, i
             decode_token_per_req=4, is_prefilling=prefilling,
             max_seq_len=int(lengths.max()))
         spec = SimpleNamespace(cu_num_draft_tokens=draft_counts.cumsum(0))
-        previous, _, anchors, _ = native.prepare_inputs_padded(proposer, common, spec, counts)
+        prepared, _, anchors, rejected = native.prepare_inputs_padded(proposer, common, spec, counts)
         used = positions[anchors].repeat(3, 1)
-        with native_draft_scope(proposer):
+        with _later_drafts(native, proposer, prepared, rejected) as previous:
             for index in (1, 2):
                 previous, metadata = native.attn_update_stack_num_spec_norm(
-                    proposer, index, None, previous, size, input_capacity, used,
+                    proposer, index, previous, size, input_capacity, used,
                     modes.NONE, attn_group=group)
+                assert torch.equal(metadata.seq_lens, lengths - rejected + index)
                 assert metadata.query_start_loc.tolist() == list(range(size + 1))
                 assert metadata.slot_mapping[size:].eq(-1).all()
                 assert proposer.seq_lens_group[index][size:].eq(0).all()

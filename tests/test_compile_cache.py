@@ -1,6 +1,5 @@
 # Archive #28/#77/#96: no heavy imports; #34/#36: native model options unchanged.
 # #85: stale source/config identity; #94/#95: persisted failure provenance.
-import builtins
 from copy import deepcopy
 import json
 import os
@@ -11,6 +10,7 @@ import types
 
 import pytest
 
+from reference_paths import RELEASE
 from tools import compile_cache, target_cli
 
 
@@ -21,7 +21,7 @@ def fixture(tmp_path, monkeypatch):
     (source / "__init__.py").write_text("# lightweight package\n")
     (source / "plugin.py").write_text("MODE = 'BF16'\n")
     monkeypatch.setattr(compile_cache, "_versions", lambda: {
-        "torch": "2.10", "torch-npu": "2.10", "vllm": "0.23", "vllm-ascend": "0.23"})
+        "torch": "2.10", "torch-npu": "2.10", "vllm": RELEASE, "vllm-ascend": RELEASE})
     config = {"model": "/models/qwen", "dtype": "bfloat16", "max_num_batched_tokens": 16384,
               "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
               "speculative_config": {"num_speculative_tokens": 3},

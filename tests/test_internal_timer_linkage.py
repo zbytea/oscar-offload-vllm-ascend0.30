@@ -2,6 +2,7 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -65,4 +66,12 @@ template<AscendC::HardEvent> void Fence() {}
         assert len(helpers)==2, 'linker coalesced distinct engine recorder methods'
         assert all(line.split()[1]=='t' for line in helpers), helpers
     else:
-        assert len(helpers)==1 and helpers[0].split()[1]=='W', helpers
+        # Darwin nm reports an external Mach-O text symbol as T. Check
+        # its weak attribute separately using the extended output.
+        assert len(helpers) == 1, helpers
+        if sys.platform == "darwin":
+            details = subprocess.check_output([nm, "-m", "-C", str(linked)], text=True)
+            assert any("weak" in line and line.split()[0] == helpers[0].split()[0]
+                       for line in details.splitlines()), details
+        else:
+            assert helpers[0].split()[1] == "W", helpers

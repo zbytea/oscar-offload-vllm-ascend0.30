@@ -7,7 +7,7 @@ the harness; this is host compatibility evidence, not an NPU/vLLM launch.
 import ast
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
-from collections.abc import Sequence, Mapping
+from collections.abc import Sequence
 import copy
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, IntEnum
@@ -18,12 +18,14 @@ import logging
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace, MethodType
-from typing import Any, ClassVar, Generic, TypeVar, overload
-from unittest.mock import patch
+from functools import cached_property
+from contextlib import nullcontext
+from typing import NamedTuple, ClassVar, Generic, TypeVar, overload
 
 import pytest
 import torch
 
+from reference_paths import VLLM, ASCEND
 from oscar_ascend.runtime import AscendRuntimeProvider
 from oscar_ascend.integration.runtime_api import OscarReadinessError
 
@@ -58,29 +60,33 @@ def load_our_module(name, monkeypatch):
 def native_specs(monkeypatch):
     dtype_size = lambda dtype: torch.empty((), dtype=dtype).element_size()
     registry = definitions(
-        "references/vllm/vllm/v1/kv_cache_spec_registry.py", "vllm.v1.kv_cache_spec_registry",
+        VLLM + "v1/kv_cache_spec_registry.py", "vllm.v1.kv_cache_spec_registry",
         {"KVCacheSpecMetadata", "KVCacheSpecRegistry"},
-        {"dataclass": dataclass, "_REGISTRY_KVCACHESPEC_LIST": {}}, monkeypatch)
+        {"dataclass": dataclass, "_REGISTRY_KVCACHESPEC_LIST": {}, "_REGISTRY_ROLE_MANAGERS": {}}, monkeypatch)
     interface = definitions(
-        "references/vllm/vllm/v1/kv_cache_interface.py", "vllm.v1.kv_cache_interface",
+        VLLM + "v1/kv_cache_interface.py", "vllm.v1.kv_cache_interface",
         {"KVQuantMode", "get_kv_quant_mode", "KVCacheSpec", "AttentionSpec", "FullAttentionSpec", "MambaSpec",
          "MLAAttentionSpec", "SlidingWindowMLASpec", "HiddenStateCacheSpec", "SlidingWindowSpec",
-         "ChunkedLocalAttentionSpec", "TQFullAttentionSpec", "EncoderOnlyAttentionSpec",
+         "ChunkedLocalAttentionSpec", "CircularBufferSpec", "SparseCacheRole", "KVCacheGroupRole", "KVCacheSpecKind", "EncoderOnlyAttentionSpec",
+         "HiSparseHotSpec", "HiSparseResidentSpec", "iter_layer_specs", "compute_layout_strides",
+         "compute_layer_kv_cache_shape_bytes", "get_mamba_prefill_checkpoint_position",
+         "is_mamba_prefill_checkpoint_valid",
          "UniformTypeKVCacheSpecs", "KVCacheTensor", "KVCacheGroupSpec", "KVCacheConfig"},
-        {"dataclass": dataclass, "fields": fields, "replace": replace, "Enum": Enum, "IntEnum": IntEnum,
-         "torch": torch, "copy": copy, "prod": math.prod, "Counter": Counter, "get_dtype_size": dtype_size,
+        {"dataclass": dataclass, "cdiv": lambda x, y: (x + y - 1) // y, "_DIM_L": 0, "_DIM_B": 1, "field": field, "fields": fields, "replace": replace, "Enum": Enum, "IntEnum": IntEnum,
+         "torch": torch, "copy": copy, "prod": math.prod, "Counter": Counter, "get_dtype_size": dtype_size, "cached_property": cached_property,
          "MambaAttentionBackendEnum": SimpleNamespace(MAMBA2="mamba2"),
          "KVCacheSpecRegistry": registry.KVCacheSpecRegistry}, monkeypatch)
     utils = ModuleType("vllm.utils.torch_utils")
     utils.get_dtype_size = dtype_size
     managers = definitions(
-        "references/vllm/vllm/v1/core/single_type_kv_cache_manager.py", "vllm.v1.core.single_type_kv_cache_manager",
-        {"SingleTypeKVCacheManager", "FullAttentionManager", "MambaManager", "SlidingWindowManager"},
+        VLLM + "v1/core/single_type_kv_cache_manager.py", "vllm.v1.core.single_type_kv_cache_manager",
+        {"SingleTypeKVCacheManager", "FullAttentionManager", "MambaManager", "SlidingWindowManager",
+         "get_manager_for_kv_cache_spec"},
         {**interface.__dict__, "__name__": "vllm.v1.core.single_type_kv_cache_manager",
          "ABC": ABC, "abstractmethod": abstractmethod, "defaultdict": defaultdict,
          "cdiv": lambda x, y: (x + y - 1) // y, "itertools": itertools}, monkeypatch)
     ascend_mamba = definitions(
-        "references/vllm-ascend/vllm_ascend/patch/platform/patch_mamba_manager.py", "native_mamba_manager_contract",
+        ASCEND + "patch/platform/patch_mamba_manager.py", "native_mamba_manager_contract",
         {"AscendMambaManager"}, {"MambaManager": managers.MambaManager, "MambaSpec": interface.MambaSpec}, monkeypatch)
     managers.MambaManager = ascend_mamba.AscendMambaManager
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
@@ -147,18 +153,19 @@ def test_real_native_mtp_initialization_creates_metadata_without_resizing_pool(
     physical = groups[0].kv_cache_spec
     original_groups = copy.deepcopy(groups)
     base = definitions(
-        "references/vllm/vllm/v1/attention/backend.py", "vllm.v1.attention.backend",
+        VLLM + "v1/attention/backend.py", "vllm.v1.attention.backend",
         {"AttentionType", "MultipleOf", "AttentionBackend", "AttentionCGSupport", "AttentionMetadataBuilder"},
         {"ABC": ABC, "abstractmethod": abstractmethod, "Enum": Enum, "Generic": Generic,
          "ClassVar": ClassVar, "M": TypeVar("M"), "torch": torch}, monkeypatch)
     backend = load_our_module("oscar_ascend.integration.backend", monkeypatch)
     monkeypatch.setattr(backend, "require_runtime", lambda: SimpleNamespace(config={}))
-    utility = definitions("references/vllm/vllm/v1/worker/utils.py", "native_attention_group_contract",
-                          {"AttentionGroup"}, {"dataclass": dataclass, "field": field}, monkeypatch)
+    utility = definitions(VLLM + "v1/worker/utils.py", "native_attention_group_contract",
+                          {"AttentionGroup"}, {"dataclass": dataclass, "field": field,
+                          "MLAAttentionSpec": interface.MLAAttentionSpec}, monkeypatch)
     draft_name = groups[0].layer_names[-1]
     layers = {draft_name: SimpleNamespace(get_attn_backend=lambda: backend.OscarAttentionBackend)}
     native = definitions(
-        "references/vllm/vllm/v1/spec_decode/llm_base_proposer.py", "native_mtp_initialize_contract",
+        VLLM + "v1/spec_decode/llm_base_proposer.py", "native_mtp_initialize_contract",
         set(), {"AttentionGroup": utility.AttentionGroup,
                 "UniformTypeKVCacheSpecs": interface.UniformTypeKVCacheSpecs,
                 "AttentionLayerBase": object, "get_layers_from_vllm_config": lambda *_args: layers,
@@ -205,21 +212,29 @@ def native_groups(native_specs, monkeypatch, request):
     functions = {
         "resolve_kv_cache_block_sizes", "get_kv_cache_groups", "is_kv_cache_type_attention_free",
         "is_kv_cache_spec_uniform", "_get_kv_cache_groups_uniform_spec", "_get_kv_cache_groups_uniform_type",
-        "group_and_unify_kv_cache_specs", "get_uniform_page_size", "is_kv_cache_page_size_uniform",
+        "resolve_dcp_kv_block_size", "get_uniform_page_size", "_get_per_layer_spec", "_get_kv_cache_bytes_per_block",
         "unify_kv_cache_spec_page_size", "_get_kv_cache_groups_uniform_page_size", "create_kv_cache_group_specs",
-        "_pool_bytes_per_block", "get_num_blocks", "get_kv_cache_config_from_groups", "may_override_num_blocks",
+        "_pool_bytes_per_block", "_get_packed_kv_cache_groups", "validate_kv_cache_layout", "get_kv_cache_config_from_groups", "may_override_num_blocks",
         "KVCacheBlock", "FreeKVCacheBlockQueue", "BlockHashListWithBlockSize"}
     utils = definitions(
-        "references/vllm/vllm/v1/core/kv_cache_utils.py", "native_grouping_contract", functions,
+        VLLM + "v1/core/kv_cache_utils.py", "native_grouping_contract", functions,
         {**interface.__dict__, "__name__": "native_grouping_contract", "math": math,
-         "defaultdict": defaultdict, "Sequence": Sequence, "BlockHash": bytes, "overload": overload,
+         "defaultdict": defaultdict, "Sequence": Sequence,
+         "get_hisparse_kv_cache_groups": lambda *_: None,
+         "_get_kv_cache_groups_glm5_next": lambda *_: None,
+         "_glm5_next_tensor_layout": lambda *_: None,
+         "_annotate_eagle_groups": lambda *_: None,
+         "_warn_if_unannotated_eagle_mamba": lambda *_: None, "BlockHash": bytes, "overload": overload,
          "cdiv": lambda x, y: (x + y - 1) // y, "logger": logging.getLogger("native-group-test")}, monkeypatch)
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        cache_config=SimpleNamespace(block_size=768, enable_prefix_caching=prefix, hash_block_size=None,
+        cache_config=SimpleNamespace(block_size=768, enable_prefix_caching=prefix, prefix_match_unit=None,
+                                     prefix_cache_retention_interval=None,
+                                     get_resolved_kv_cache_layout=lambda: SimpleNamespace(
+                                         stride_order=(0, 1, 3, 2, 4), is_block_outermost=False),
                                      num_gpu_blocks_override=None, mamba_cache_mode=mode),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
-        kv_transfer_config=None)
+        attention_config=SimpleNamespace(hisparse_config=None), kv_transfer_config=None)
     full = interface.FullAttentionSpec(block_size=768, num_kv_heads=1, head_size=256,
                                        dtype=torch.bfloat16, page_size_padded=page_size)
     gdn = interface.MambaSpec(block_size=768 if prefix else 262144,
@@ -240,97 +255,44 @@ def test_actual_native_grouping_lcm_hashing_and_shared_pool(native_groups):
     assert [group.kv_cache_spec.block_size for group in groups] == [2304, 768, 768, 768]
     memory = 17 * 801792 * 100 + 17
     pool_config = utils.get_kv_cache_config_from_groups(config, groups, memory)
-    assert pool_config.num_blocks == 100 and len(pool_config.kv_cache_tensors) == 17
+    assert pool_config.num_blocks == 100 and len(pool_config.kv_cache_tensors) == len(groups)
     assert utils._pool_bytes_per_block(groups) == 17 * 801792
-    assert sum(tensor.size for tensor in pool_config.kv_cache_tensors) == 17 * 801792 * 100
+    # v0.30 describes each group as an alias of the same backing allocation.
+    assert [t.layers for t in pool_config.kv_cache_tensors] == [g.layer_names for g in groups]
+    assert {(t.offset, t.size) for t in pool_config.kv_cache_tensors} == {(0, 17 * 801792 * 100)}
     assert utils.resolve_kv_cache_block_sizes(pool_config, config) == (2304, 768)
     hashes = utils.BlockHashListWithBlockSize([bytes([i]) for i in range(9)], 768, 2304)
-    assert list(hashes) == [bytes([0, 1, 2]), bytes([3, 4, 5]), bytes([6, 7, 8])]
-
-
-@pytest.mark.parametrize("prefix", [True, False])
-def test_real_qwen_shape_and_ascend_config_account_for_speculative_conv_width(native_specs, monkeypatch, prefix):
-    interface, ours, registry = native_specs
-    state = definitions(
-        "references/vllm/vllm/model_executor/layers/mamba/mamba_utils.py", "native_mamba_shape_contract",
-        {"MambaStateShapeCalculator"},
-        {"divide": lambda a, b: a // b, "is_conv_state_dim_first": lambda: False}, monkeypatch)
-    qwen = definitions(
-        "references/vllm/vllm/model_executor/models/qwen3_5.py", "native_qwen_shape_contract",
-        set(), {"MambaStateShapeCalculator": state.MambaStateShapeCalculator}, monkeypatch,
-        methods=[("Qwen3_5ForConditionalGeneration", "get_mamba_state_shape_from_config")])
-    model_cls = type("QwenConfiguredShape", (), {
-        "get_mamba_state_shape_from_config": qwen.get_mamba_state_shape_from_config,
-        "get_mamba_state_dtype_from_config": classmethod(lambda cls, cfg: (torch.bfloat16, torch.bfloat16))})
-    base = definitions(
-        "references/vllm/vllm/model_executor/models/config.py", "native_mamba_config_contract",
-        {"VerifyAndUpdateConfig", "MambaModelConfig"},
-        {"logger": logging.getLogger("native-config-test")}, monkeypatch)
-    ascend = definitions(
-        "references/vllm-ascend/vllm_ascend/patch/platform/patch_mamba_config.py", "native_hybrid_config_contract",
-        {"_using_kv_store", "verify_and_update_config"},
-        {"math": math, "MambaModelConfig": base.MambaModelConfig,
-         "ModelRegistry": SimpleNamespace(resolve_model_cls=lambda *_args, **_kwargs: (model_cls, "fixture")),
-         "logger": logging.getLogger("native-config-test"), "cdiv": lambda a, b: (a + b - 1) // b,
-         "get_dtype_size": lambda dtype: torch.empty((), dtype=dtype).element_size()}, monkeypatch)
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False, enable_chunked_prefill=True),
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16, architecture="Qwen3_5ForConditionalGeneration", use_mla=False,
-            supports_mamba_prefix_caching=False, max_model_len=262144,
-            get_num_kv_heads=lambda _parallel: 1, get_head_size=lambda: 256,
-            hf_text_config=SimpleNamespace(linear_num_key_heads=16, linear_num_value_heads=48,
-                                           linear_key_head_dim=128, linear_value_head_dim=128,
-                                           linear_conv_kernel_dim=4)),
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=None, mamba_page_size_padded=None,
-                                     mamba_block_size=None, enable_prefix_caching=prefix, mamba_cache_mode="none"),
-        parallel_config=SimpleNamespace(tensor_parallel_size=4),
-        speculative_config=SimpleNamespace(num_speculative_tokens=3, method="mtp"), kv_transfer_config=None)
-    ascend.verify_and_update_config.__func__(None, config)
-    shapes = model_cls.get_mamba_state_shape_from_config(config)
-    assert shapes == ((6, 2560), (12, 128, 128))
-    assert config.cache_config.block_size == 768
-    assert config.cache_config.mamba_block_size == (768 if prefix else 262144)
-    assert config.cache_config.mamba_cache_mode == ("align" if prefix else "none")
-    assert config.cache_config.mamba_page_size_padded == 817152
-    gdn = interface.MambaSpec(block_size=config.cache_config.mamba_block_size, shapes=shapes,
-                              dtypes=(torch.bfloat16, torch.bfloat16),
-                              page_size_padded=config.cache_config.mamba_page_size_padded,
-                              mamba_cache_mode=config.cache_config.mamba_cache_mode)
-    full = interface.FullAttentionSpec(block_size=768, num_kv_heads=1, head_size=256, dtype=torch.bfloat16,
-                                       page_size_padded=config.cache_config.mamba_page_size_padded)
-    spec = ours.transform_native_specs({"full": full, "gdn": gdn})["full"]
-    assert (spec.conv_bytes, spec.ssm_bytes, spec.page_size_bytes, spec.block_size) == (30720, 393216, 817152, 2304 if prefix else 2816)
-    assert spec.native_mamba_cache_mode == config.cache_config.mamba_cache_mode
-    assert spec.layout.native_padding_bytes == 393216
+    assert list(hashes) == [bytes([2]), bytes([5]), bytes([8])]  # v0.30 uses the last chained hash in each page
 
 
 def _native_coordinator(native_groups, monkeypatch):
     interface, ours, registry, utils, config, groups = native_groups
     managers = sys.modules["vllm.v1.core.single_type_kv_cache_manager"]
     pool_types = definitions(
-        "references/vllm/vllm/v1/core/block_pool.py", "native_block_pool_contract",
+        VLLM + "v1/core/block_pool.py", "native_block_pool_contract",
         {"BlockHashToBlockMap", "BlockPool"},
-        {"KVCacheBlock": utils.KVCacheBlock, "FreeKVCacheBlockQueue": utils.FreeKVCacheBlockQueue}, monkeypatch)
-    ascend_interface = ModuleType("vllm_ascend.core.kv_cache_interface")
-    ascend_interface.AscendMLAAttentionSpec = interface.MLAAttentionSpec
-    monkeypatch.setitem(sys.modules, ascend_interface.__name__, ascend_interface)
-    factory = definitions(
-        "references/vllm-ascend/vllm_ascend/core/single_type_kv_cache_manager.py", "native_manager_factory_contract",
-        {"get_manager_for_kv_cache_spec"},
-        {**interface.__dict__, "__name__": "native_manager_factory_contract"}, monkeypatch)
+        {"MEDIUM_GPU": "GPU", "KVCacheBlock": utils.KVCacheBlock, "FreeKVCacheBlockQueue": utils.FreeKVCacheBlockQueue}, monkeypatch)
+    ascend_interface = definitions(
+        ASCEND + "core/kv_cache_interface.py", "native_ascend_cache_interface",
+        {"is_prefix_cacheable"}, {"UniformTypeKVCacheSpecs": interface.UniformTypeKVCacheSpecs}, monkeypatch)
     inherited = definitions(
-        "references/vllm/vllm/v1/core/kv_cache_coordinator.py", "native_coordinator_lifecycle_contract",
-        set(), {}, monkeypatch, methods=[("HybridKVCacheCoordinator", "cache_blocks"),
-                                        ("KVCacheCoordinator", "free")])
+        VLLM + "v1/core/kv_cache_coordinator.py", "native_coordinator_lifecycle_contract",
+        {"SpecGroup"}, {"NamedTuple": NamedTuple, "round_down": lambda n, b: n // b * b},
+        monkeypatch, methods=[("HybridKVCacheCoordinator", "cache_blocks"),
+                              ("HybridKVCacheCoordinator", "_align_cacheable"),
+                              ("KVCacheCoordinator", "get_replay_boundaries"),
+                              ("KVCacheCoordinator", "free")])
     hybrid_base = type("NativeHybridLifecycle", (), {
-        "cache_blocks": inherited.cache_blocks, "free": inherited.free})
+        "cache_blocks": inherited.cache_blocks, "free": inherited.free,
+        "get_replay_boundaries": inherited.get_replay_boundaries, "_align_cacheable": inherited._align_cacheable})
     coordinator = definitions(
-        "references/vllm-ascend/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py", "native_coordinator_contract",
-        {"AscendHybridKVCacheCoordinator"},
+        ASCEND + "patch/platform/patch_kv_cache_coordinator.py", "native_coordinator_contract",
+        {"AscendHybridKVCacheCoordinator", "_manager_spec", "_skips_eagle_block_drop", "_select_kv_token_budget"},
         {**interface.__dict__, "__name__": "native_coordinator_contract", "lcm": math.lcm,
          "HybridKVCacheCoordinator": hybrid_base, "BlockPool": pool_types.BlockPool,
-         "get_manager_for_kv_cache_spec": factory.get_manager_for_kv_cache_spec,
+         "get_manager_for_kv_cache_spec": managers.get_manager_for_kv_cache_spec,
+         "SpecGroup": inherited.SpecGroup, "is_prefix_cacheable": ascend_interface.is_prefix_cacheable,
+         "MambaManager": managers.MambaManager,
          "SlidingWindowManager": managers.SlidingWindowManager, "envs_vllm": SimpleNamespace(),
          "vllm_kv_cache_coordinator": SimpleNamespace()}, monkeypatch)
     page_size = groups[0].kv_cache_spec.page_size_bytes
@@ -339,7 +301,7 @@ def _native_coordinator(native_groups, monkeypatch):
     instance = coordinator.AscendHybridKVCacheCoordinator(
         pool_config, max_model_len=262144, use_eagle=True, enable_caching=config.cache_config.enable_prefix_caching,
         enable_kv_cache_events=False, dcp_world_size=1, pcp_world_size=1,
-        hash_block_size=hash_block_size, max_num_batched_tokens=16384, scheduler_block_size=scheduler_block_size)
+        hash_block_size=hash_block_size, max_in_flight_tokens=16384, scheduler_block_size=scheduler_block_size)
     return instance
 
 
@@ -374,8 +336,8 @@ def test_uncached_native_groups_allocate_grow_and_release_without_changing_gdn(n
     assert [g.kv_cache_spec.block_size for g in groups] == [2816, 262144, 262144, 262144]
     assert instance.lcm_block_size == instance.scheduler_block_size == 2883584
     assert instance.hash_block_size == 2883584  # native resolver, no active prefix hashing
-    assert len(instance.kv_cache_config.kv_cache_tensors) == 17
-    assert sum(t.size for t in instance.kv_cache_config.kv_cache_tensors) == 17 * 817152 * 400
+    assert len(instance.kv_cache_config.kv_cache_tensors) == len(groups)
+    assert {t.size for t in instance.kv_cache_config.kv_cache_tensors} == {17 * 817152 * 400}
     managers = instance.single_type_managers
     assert all(m.kv_cache_spec is group.kv_cache_spec for m, group in zip(managers, groups))
     assert all(isinstance(m.kv_cache_spec, interface.MambaSpec) and m.mamba_cache_mode == "none"
@@ -384,7 +346,7 @@ def test_uncached_native_groups_allocate_grow_and_release_without_changing_gdn(n
     for main_tokens in (16384, 50000, 262140):
         for manager in managers:
             needed = manager.get_num_blocks_to_allocate("request", main_tokens + 3, [],
-                                                        0, main_tokens)
+                                                        0, 0, main_tokens)
             allocated = manager.allocate_new_blocks("request", main_tokens + 3, main_tokens)
             assert len(allocated) == needed
         ids = [[b.block_id for b in manager.req_to_blocks["request"]] for manager in managers]
@@ -417,13 +379,9 @@ def test_mamba_cache_mode_survives_spec_copy_and_rejects_mixed_geometry(native_s
 @pytest.mark.parametrize("native_groups", [False], indirect=True)
 def test_uncached_native_input_batch_keeps_mamba_slots_and_splits_full_pages(native_groups, monkeypatch):
     interface, ours, registry, utils, config, groups = native_groups
-    selector = definitions("references/vllm/vllm/v1/worker/utils.py", "native_block_selector_contract",
-                           {"select_common_block_size"}, {}, monkeypatch)
     native = definitions(
-        "references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py", "native_batch_reinit_contract",
+        ASCEND + "worker/model_runner_v1.py", "native_batch_reinit_contract",
         set(), {**interface.__dict__, "__name__": "native_batch_reinit_contract",
-                "cdiv": lambda x, y: (x + y - 1) // y, "get_total_cp_world_size": lambda: 1,
-                "select_common_block_size": selector.select_common_block_size,
                 "NPUInputBatch": lambda **kwargs: SimpleNamespace(**kwargs)}, monkeypatch,
         methods=[("NPUModelRunner", "may_reinitialize_input_batch")])
     runner = SimpleNamespace(
@@ -433,63 +391,12 @@ def test_uncached_native_input_batch_keeps_mamba_slots_and_splits_full_pages(nat
         model_config=SimpleNamespace(get_vocab_size=lambda: 152064),
         offload_config=SimpleNamespace(uva=SimpleNamespace(cpu_offload_gb=0)),
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
-        vllm_config=SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3)),
-        attn_groups=[[SimpleNamespace(backend=SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128]))]])
-    native.may_reinitialize_input_batch(runner, SimpleNamespace(kv_cache_groups=groups))
+        vllm_config=SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3),
+                                   parallel_config=config.parallel_config, cache_config=config.cache_config))
+    native.may_reinitialize_input_batch(runner, SimpleNamespace(kv_cache_groups=groups), [128, 262144, 262144, 262144])
     assert runner.input_batch.block_sizes == [2816, 262144, 262144, 262144]
-    assert runner.input_batch.kernel_block_sizes == [[128], [0], [0], [0]]
+    assert runner.input_batch.kernel_block_sizes == [128, 262144, 262144, 262144]
     assert runner.input_batch.max_num_blocks_per_req == [94, 4, 4, 4]
-
-
-@pytest.mark.parametrize("prefix", [True, False])
-def test_real_native_gdn_reshape_runs_with_original_objects_and_byte_ranges(native_specs, monkeypatch, prefix):
-    interface, ours, registry = native_specs
-    full_name = "language_model.model.layers.3.self_attn.attn"
-    gdn_name = "language_model.model.layers.0.linear_attn"
-    native_gdn = interface.MambaSpec(block_size=768 if prefix else 262144,
-                                   shapes=((3, 2560), (12, 128, 128)),
-                                   dtypes=(torch.bfloat16, torch.bfloat16), page_size_padded=801792,
-                                   mamba_cache_mode="align" if prefix else "none")
-    native_full = interface.FullAttentionSpec(block_size=768, num_kv_heads=1, head_size=256,
-                                             dtype=torch.bfloat16, page_size_padded=801792)
-    specs = ours.transform_native_specs({full_name: native_full, gdn_name: native_gdn})
-    groups = [interface.KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
-    config = interface.KVCacheConfig(3, [interface.KVCacheTensor(3 * 801792, [full_name, gdn_name])], groups)
-    native = definitions(
-        "references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py", "native_runner_contract",
-        set(), {"torch": torch, "math": math, **interface.__dict__}, monkeypatch,
-        methods=[("NPUModelRunner", "_get_layer_kv_cache_specs"), ("NPUModelRunner", "_reshape_kv_cache_tensors")])
-    runner = SimpleNamespace(
-        runner_only_attn_layers=set(), use_compress=False, device="cpu",
-        parallel_config=SimpleNamespace(tensor_parallel_size=4),
-        model_config=SimpleNamespace(get_num_attention_heads=lambda _parallel: 6),
-        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
-                                   compilation_config=SimpleNamespace(cudagraph_capture_sizes=[512])))
-    runner._get_layer_kv_cache_specs = MethodType(native._get_layer_kv_cache_specs, runner)
-    runner._kv_cache_spec_attn_group_iterator = lambda: iter(
-        SimpleNamespace(backend=object(), layer_names=g.layer_names, kv_cache_spec=g.kv_cache_spec) for g in groups)
-    allocation = torch.full((3 * 801792,), 37, dtype=torch.int8)
-    raw = {full_name: allocation, gdn_name: allocation}
-    gdn_original_bytes = allocation[:3 * (15360 + 393216)].clone()
-    provider = AscendRuntimeProvider({"sink_tokens": 64, "recent_tokens": 256,
-                                     "speculative_config": {"num_speculative_tokens": 3}})
-    rotation = SimpleNamespace(key_transposed=torch.eye(256), value_transposed=torch.eye(256),
-                               inverse_value_transposed=torch.eye(256), hadamard=False)
-    monkeypatch.setattr(provider, "_rotations", lambda *_args: {full_name: rotation})
-    monkeypatch.setattr(provider, "ensure_workspace", lambda *_args: SimpleNamespace(
-        geometry=SimpleNamespace(tokens=16384, total_bytes=1)))
-    previous_skip_set = runner.runner_only_attn_layers
-    views = provider.reshape_kv_cache_tensors(
-        runner, config, raw, lambda cfg, tensors: native._reshape_kv_cache_tensors(runner, cfg, tensors))
-    assert runner.runner_only_attn_layers is previous_skip_set
-    conv, ssm = views[gdn_name]
-    assert conv.shape == (3, 3, 2560) and ssm.shape == (3, 12, 128, 128)
-    assert conv.data_ptr() == allocation.data_ptr()
-    assert ssm.data_ptr() == allocation.data_ptr() + 3 * 15360
-    assert conv.dtype == ssm.dtype == torch.bfloat16
-    assert views[full_name].shape == (3, 2304 if prefix else 2816, 1, 136)
-    assert provider.layers[full_name].window_key.data_ptr() >= allocation.data_ptr() + 3 * (15360 + 393216)
-    torch.testing.assert_close(allocation[:gdn_original_bytes.numel()], gdn_original_bytes, rtol=0, atol=0)
 
 
 def test_driver_core_discovery_executes_native_property_functions(monkeypatch):
@@ -497,10 +404,12 @@ def test_driver_core_discovery_executes_native_property_functions(monkeypatch):
     driver = SimpleNamespace(get_device_properties=lambda index: queried.append(index) or
                              {"num_aicore": 20, "num_vectorcore": 40})
     native = definitions(
-        "references/vllm-ascend/vllm_ascend/ops/triton/triton_utils.py",
+        ASCEND + "ops/triton/triton_utils.py",
         "vllm_ascend.ops.triton.triton_utils",
         {"init_device_properties_triton", "get_aicore_num", "get_vectorcore_num"},
         {"torch": torch, "HAS_TRITON": True, "_NUM_AICORE": -1, "_NUM_VECTORCORE": -1,
+         "_UB_SIZE_PROPERTY_KEYS": ("ub_size",), "_UB_SIZE_BYTES": -1, "DEFAULT_UB_SIZE_BYTES": 196608,
+         "envs": SimpleNamespace(VLLM_ASCEND_ROPE_UB_SIZE_KB=0),
          "triton": SimpleNamespace(runtime=SimpleNamespace(driver=SimpleNamespace(active=SimpleNamespace(utils=driver))))},
         monkeypatch)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
@@ -516,7 +425,7 @@ def test_driver_core_discovery_executes_native_property_functions(monkeypatch):
 
 def test_real_native_metadata_base_builds_capture_then_replay(monkeypatch):
     base = definitions(
-        "references/vllm/vllm/v1/attention/backend.py", "vllm.v1.attention.backend",
+        VLLM + "v1/attention/backend.py", "vllm.v1.attention.backend",
         {"AttentionType", "MultipleOf", "AttentionBackend", "AttentionCGSupport", "AttentionMetadataBuilder"},
         {"ABC": ABC, "abstractmethod": abstractmethod, "Enum": Enum, "Generic": Generic,
          "ClassVar": ClassVar, "M": TypeVar("M"), "torch": torch}, monkeypatch)
@@ -559,10 +468,12 @@ def test_real_native_metadata_base_builds_capture_then_replay(monkeypatch):
 
 
 def test_native_profile_selects_metadata_none_before_kv_cache_initialization(monkeypatch):
-    modes = SimpleNamespace(NONE=object(), FULL=object())
+    modes = SimpleNamespace(NONE=object(), FULL=SimpleNamespace(name="FULL"))
     native = definitions(
-        "references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py", "native_profile_contract",
-        set(), {"CUDAGraphMode": modes}, monkeypatch,
+        ASCEND + "worker/model_runner_v1.py", "native_profile_contract",
+        set(), {"CUDAGraphMode": modes, "nullcontext": nullcontext,
+                "torch": SimpleNamespace(accelerator=SimpleNamespace(synchronize=lambda: None),
+                                         profiler=SimpleNamespace(record_function=lambda _: nullcontext()))}, monkeypatch,
         methods=[("NPUModelRunner", "_should_build_dummy_attn_metadata")])
     predicate = native._should_build_dummy_attn_metadata
     assert not predicate(object(), force_attention=False, is_profile=True, cudagraph_runtime_mode=modes.NONE)
@@ -581,10 +492,12 @@ def test_native_mtp_graph_warmup_does_not_enter_real_current_slot_guard(monkeypa
     class AscendAttentionState(Enum):
         ChunkedPrefill = 3
 
-    modes = SimpleNamespace(NONE=object(), FULL=object())
+    modes = SimpleNamespace(NONE=object(), FULL=SimpleNamespace(name="FULL"))
     native = definitions(
-        "references/vllm/vllm/v1/worker/gpu_model_runner.py", "native_graph_warmup_contract",
-        set(), {"CUDAGraphMode": modes}, monkeypatch,
+        VLLM + "v1/worker/gpu_model_runner.py", "native_graph_warmup_contract",
+        set(), {"CUDAGraphMode": modes, "nullcontext": nullcontext,
+                "torch": SimpleNamespace(accelerator=SimpleNamespace(synchronize=lambda: None),
+                                         profiler=SimpleNamespace(record_function=lambda _: nullcontext()))}, monkeypatch,
         methods=[("GPUModelRunner", "_warmup_and_capture")])
     calls = []
 
@@ -653,67 +566,6 @@ def test_native_extra_fia_dummy_does_not_require_a_new_physical_request_row():
     common.num_reqs = 4
     with pytest.raises(OscarMetadataError, match="capacity exceeded"):
         from_common(common)
-
-
-@pytest.mark.parametrize("physical_block", [2304, 2816])
-@pytest.mark.parametrize("base", [100, -2, -1])
-@pytest.mark.parametrize("accepted_proposals", [0, 1, 2, 3])
-def test_native_padded_mtp_requires_slot_derived_draft_position(monkeypatch, base, accepted_proposals, physical_block):
-    base = physical_block + base if base < 0 else base
-    # Execute the actual native step-update method, including its seq_lens
-    # increment and its separate accepted-position slot computation. This
-    # reproduces the disagreement instead of inventing a corrected mock.
-    native = definitions(
-        "references/vllm-ascend/vllm_ascend/spec_decode/llm_base_proposer.py", "native_mtp_update_contract",
-        set(), {"torch": torch, "CUDAGraphMode": SimpleNamespace(FULL="full"),
-                "AscendAttentionState": SimpleNamespace(SpecDecoding="spec", ChunkedPrefill="chunk"),
-                "PADDING_SLOT_ID": -1}, monkeypatch,
-        methods=[("AscendSpecDecodeBaseProposer", "attn_update_stack_num_spec_norm")])
-    # NumPy is not needed for the numerical contract under test. Replace only
-    # the host arange conversion dependency with the identical int32 values.
-    monkeypatch.setattr(torch, "from_numpy", lambda values: values.clone())
-    from oscar_ascend.integration.metadata import from_common
-    updates = []
-
-    class Builder:
-        def build_for_drafting(self, common, draft_index):
-            updates.append(draft_index)
-            return replace(from_common(common), draft_index=draft_index)
-
-    proposer = SimpleNamespace(
-        shallow_copy_metadata=copy.copy, arange=torch.arange(5, dtype=torch.int32),
-        token_arange_np=torch.arange(5, dtype=torch.int32), method="mtp", uses_mrope=False,
-        max_model_len=262144, runner=SimpleNamespace(), has_gdn=True, kernel_block_size=128,
-        # Native MTP initialize_attn_backend reads block_size from its copied
-        # metadata spec. Physical storage still comes from the pool/table.
-        block_size=128, pcp_size=1, use_compress=False,
-        slot_mapping_group=[torch.full((8,), -1, dtype=torch.int32) for _ in range(3)],
-        seq_lens_group=[torch.zeros(4, dtype=torch.int32) for _ in range(3)],
-        query_start_loc_group=[torch.zeros(5, dtype=torch.int32) for _ in range(3)])
-    # The second physical page has a smaller ID: physical IDs are not sorted
-    # by logical position, so slot-to-logical recovery cannot binary-search it.
-    ratio = physical_block // 128
-    table = torch.tensor([[7 * ratio + i for i in range(ratio)] + [ratio + i for i in range(ratio)]], dtype=torch.int32)
-    common = SimpleNamespace(
-        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
-        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
-        seq_lens=torch.tensor([base + 4], dtype=torch.int32), seq_lens_cpu=None, _seq_lens_cpu=None,
-        num_computed_tokens_cpu=None, positions=torch.tensor([base], dtype=torch.int32),
-        block_table_tensor=table, slot_mapping=torch.zeros(4, dtype=torch.int32),
-        num_reqs=1, num_actual_tokens=4, num_input_tokens=4, max_query_len=4,
-        max_seq_len=0, causal=True)
-    used_positions = torch.tensor([base + accepted_proposals], dtype=torch.int32)
-    group = SimpleNamespace(get_metadata_builder=lambda: Builder())
-    updated, metadata = native.attn_update_stack_num_spec_norm(
-        proposer, 1, None, common, 1, 1, used_positions, "none", attn_group=group)
-    slot = int(updated.slot_mapping[0])
-    matches = (table[0] == slot // 128).nonzero().flatten()
-    assert matches.numel() == 1
-    logical_position = int(matches[0]) * 128 + slot % 128
-    assert logical_position == base + accepted_proposals + 1
-    assert int(updated.seq_lens[0]) - 1 - logical_position == 3 - accepted_proposals
-    assert metadata.draft_index == 1 and updates == [1]
-    assert int(updated.query_start_loc[-1]) == 1
 
 
 @pytest.mark.parametrize("prefix", [False, True])

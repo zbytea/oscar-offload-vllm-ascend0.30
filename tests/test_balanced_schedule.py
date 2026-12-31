@@ -94,21 +94,19 @@ def test_c4_pass_two_anchors_keep_unique_members_after_owner_change():
 
 
 def test_balanced_clone_changes_only_owner_schedule_and_exported_names():
-    base = BASE.read_text()
-    balanced = BALANCED.read_text()
-    marker = "// EXPERIMENT ONLY: exact INT2 unpack for the fe0 query-major schedule. Archive"
-    assert marker in base and marker in balanced
-    # The new D.4 header is intentionally additional. All inherited math and
-    # flags must remain text-identical after normalizing the owner schedule.
-    balanced = balanced.split(marker, 1)[1]
-    base = base.split(marker, 1)[1]
-    balanced = balanced.replace(
-        "    // This is an owner tile, not the task's mathematical query group.\n"
-        "    // Prepare still permits qcount<=kQueryRows/(hq/hk); a 21-token leader\n"
-        "    // may cross several four-token owner tiles, whose followers only write\n"
-        "    // their own status. Do not split the leader or its ordered KV traversal.\n"
-        "    constexpr int64_t scheduleTile=4;",
-        "    const int64_t queryTile=kQueryRows/(g.hq/g.hk);")
+    # Documentation differs between the forks. Keep every code line,
+    # including the striped D256 guard and all preprocessor directives.
+    def code(path):
+        return "\n".join(line for line in path.read_text().splitlines()
+                         if not line.lstrip().startswith("//"))
+
+    base = code(BASE)
+    balanced = code(BALANCED)
+    assert balanced.count("constexpr int64_t scheduleTile=4;") == 1
+    assert "CvTaskSchedule schedule{g.tokens,scheduleTile,perToken}" in balanced
+    assert "tokenBegin+scheduleTile,g.tokens" in balanced
+    balanced = balanced.replace("constexpr int64_t scheduleTile=4;",
+                                "const int64_t queryTile=kQueryRows/(g.hq/g.hk);")
     balanced = balanced.replace("CvTaskSchedule schedule{g.tokens,scheduleTile,perToken}",
                                 "CvTaskSchedule schedule{g.tokens,queryTile,perToken}")
     balanced = balanced.replace("tokenBegin+scheduleTile,g.tokens",

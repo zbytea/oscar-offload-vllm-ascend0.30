@@ -1,15 +1,11 @@
 """Archive #137/#152/#155: synthetic admission work is conserved exactly."""
 
-import ast
-from pathlib import Path
-from types import SimpleNamespace
+from test_bounded_whole_prefill_native import Request, native_class
 
 from tools.experiments.admission_replay import (
     WHOLE_LIMIT, align_split, distribute_rounds, scenarios, simulate,decode_routes,
 )
 
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_current_mixed_selector_exposes_short_decodes_to_cluster_path():
@@ -22,29 +18,22 @@ def test_current_mixed_selector_exposes_short_decodes_to_cluster_path():
     assert new=={'attention_cv_bundle_decode_out':31}
 
 
-def native_align_split(prompt: int, already: int, proposed: int, block: int) -> int:
-    tree = ast.parse((ROOT / "references/vllm/vllm/v1/core/sched/scheduler.py").read_text())
-    function = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
-                    and node.name == "_mamba_block_aligned_split")
-    namespace = {"Request": object}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), "<pinned native align>", "exec"), namespace)
-    scheduler = SimpleNamespace(cache_config=SimpleNamespace(block_size=block), use_eagle=True)
-    request = SimpleNamespace(num_computed_tokens=already, num_prompt_tokens=prompt, num_tokens=prompt)
-    return namespace[function.name](scheduler, request, proposed)
-
-
-def test_mtp_eagle_align_leaves_extra_block_and_tail():
+def test_synthetic_replay_matches_vllm_with_eagle_block_drop():
+    # This simulation is scoped to the upstream drop policy. Standalone
+    # Ascend suppresses that drop via its scheduler patch.
     assert WHOLE_LIMIT == 32256
     assert align_split(20000, 0, 20000, None) == 20000
     assert align_split(20000, 0, 20000, 512) == 19456
     assert align_split(20000, 19456, 544, 512) == 544
     assert align_split(20000, 0, 20000, 1024) == 18432
+    scheduler = native_class()()
     for block in (512, 1024):
+        scheduler.cache_config.block_size = scheduler.hash_block_size = block
         for prompt, already, proposed in ((20000, 0, 20000), (20000, 0, 16384),
                                           (20000, 0, 12000), (20000, 19456, 544),
                                           (30000, 0, 30000), (65000, 16384, 16384)):
-            assert align_split(prompt, already, proposed, block) == native_align_split(
-                prompt, already, proposed, block)
+            assert align_split(prompt, already, proposed, block) == scheduler._mamba_block_aligned_split(
+                Request("prompt", prompt=prompt, computed=already), proposed)
 
 
 def test_whole_admission_removes_only_prior_chunk_history_and_preserves_tokens():

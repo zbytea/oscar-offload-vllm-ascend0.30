@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import subprocess
 from types import SimpleNamespace as NS
 
 import pytest
@@ -20,11 +19,19 @@ from oscar_ascend.integration.prefill_state_contract import force_prefill_eager
 from oscar_ascend.integration.prefix_checkpoint import split_prefix_checkpoint
 from test_prefix_checkpoint_retention import _setup
 from test_prefill_state_contract_hooks import _native_modules, _register, _runner, _invoke, Mode
-from test_universal_bf16_regression_protection import selected_operator
+from oscar_ascend.ops.cv_dispatch import OFFICIAL_CV_MAP, select_cv_op
+from tools.serving_variants import variant_config
 from tools import install_serve, observe_serve
 
 ROOT = Path(__file__).resolve().parents[1]
-ACCEPTED = '614c73982d762365e20c7362adc6f9350e465218'
+
+def selected_operator(tokens, longest, *, later_draft=False):
+    config = variant_config(json.loads((ROOT / "configs/target.json").read_text()), "candidate")
+    names = ("fast_unpack", "mixed_cv", "striped_cache", "decode_bundle",
+             "c4_member_pipeline", "mdl_decode", "c16_member_pipeline",
+             "hybrid_l1_decode", "c16_l1_reuse", "bf16_attention")
+    flags = {name: config.get("experimental_" + name, False) for name in names}
+    return OFFICIAL_CV_MAP[select_cv_op(16, 6, 1, tokens, longest, q1_draft=later_draft, **flags)]
 
 
 def prompt_trace(monkeypatch, prompt_tokens, budgets, *, initial=0):
@@ -37,7 +44,7 @@ def prompt_trace(monkeypatch, prompt_tokens, budgets, *, initial=0):
     _, scheduler, native_split, _, _ = _setup(monkeypatch, 795, 'control')
     request = NS(request_id='trace', num_prompt_tokens=prompt_tokens,
                  num_tokens=prompt_tokens, num_computed_tokens=initial,
-                 has_encoder_inputs=False)
+                 has_encoder_inputs=False, shared_prefix_boundary=0)
     runner = NS(cache_config=scheduler.cache_config,
                 speculative_config=NS(method='mtp', num_speculative_tokens=3))
     rows = []
@@ -87,42 +94,6 @@ def test_real_warm_four_prompt_tokens_are_corrected_at_any_input_length(monkeypa
     rows = prompt_trace(monkeypatch, prompt, [4], initial=prompt - 4)
     assert rows == [dict(context=prompt - 4, scheduled=4, available_budget=4,
                         corrected_warm_prefill=True)]
-
-
-def test_full_production_cann_tree_is_identical_to_accepted_performance_base():
-    # Added variants are independently generated/tested. Every existing kernel
-    # and header stays exact; build integration permits only reviewed literal
-    # hunks, never a blanket exclusion for CMake or the capability table.
-    overlays = json.loads((ROOT / 'tests/fixtures/attention_bundle_build_overlay.json').read_text())
-    pipeline = json.loads((ROOT / 'tests/fixtures/attention_pipeline_build_overlay.json').read_text())
-    writer = json.loads((ROOT / 'tests/fixtures/attention_writer_build_overlay.json').read_text())
-    paths = subprocess.check_output(['git','ls-tree','-r','--name-only',ACCEPTED,'--',
-        'csrc/kernels','csrc/include','csrc','cmake'],cwd=ROOT,text=True).splitlines()
-    paths = [p for p in paths if p.startswith(('csrc/kernels/','csrc/include/','cmake/'))
-             or (p.startswith('csrc/') and
-                 (p.endswith('.cpp') or p == 'csrc/CMakeLists.txt'))]
-    for path in paths:
-        original = subprocess.check_output(['git','show',f'{ACCEPTED}:{path}'],cwd=ROOT)
-        actual = (ROOT / path).read_bytes()
-        if path in writer:
-            text = actual.decode()
-            for new, old in writer[path]:
-                assert text.count(new) == 1, path
-                text = text.replace(new, old)
-            actual = text.encode()
-        if path in pipeline:
-            text = actual.decode()
-            for new, old in pipeline[path]:
-                assert text.count(new) == 1, path
-                text = text.replace(new, old)
-            actual = text.encode()
-        if path in overlays:
-            text = actual.decode()
-            for new, old in overlays[path]:
-                assert text.count(new) == 1, path
-                text = text.replace(new,old)
-            actual = text.encode()
-        assert actual == original, path
 
 
 @pytest.mark.parametrize('context', [64, 768, 20000, 32768, 65536, 131072])

@@ -66,7 +66,7 @@ def test_reshape_binds_target_scalar_but_not_draft_scalar(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     spec = module.OscarFullAttentionSpec()
     spec.page_size_bytes, spec.head_size, spec.num_kv_heads = 128, 256, 1
-    spec.layout, spec.block_size = object(), 128
+    spec.layout, spec.block_size, spec.compact_gdn = object(), 128, False
     names = ("model.layers.3.self_attn.attn", "mtp.layers.0.self_attn.attn")
     runner = NS(device="cpu", runner_only_attn_layers=set(), parallel_config=None,
                 _get_layer_kv_cache_specs=lambda _: dict.fromkeys(names, spec),
@@ -80,8 +80,12 @@ def test_reshape_binds_target_scalar_but_not_draft_scalar(monkeypatch):
                     inverse_value_transposed=torch.eye(256), hadamard=False)
     provider._rotations = lambda *_: {names[0]: NS(**matrices, key_clip_ratio=.945),
                                      names[1]: NS(**matrices, key_clip_ratio=None)}
-    provider._snapshot_layout = lambda _: NS(required_bytes=0,
-        views=lambda *_: (torch.empty(1), torch.empty(1), torch.empty(1)))
+
+    def snapshot_layout(layer_spec, placement):
+        assert layer_spec is spec and placement is None
+        return NS(required_bytes=0, views=lambda *_: (torch.empty(1), torch.empty(1), torch.empty(1)))
+
+    provider._snapshot_layout = snapshot_layout
     provider.ensure_workspace = lambda *_: NS(geometry=NS(tokens=1, total_bytes=0))
     raw = {name: torch.empty(128, dtype=torch.uint8) for name in names}
     provider.reshape_kv_cache_tensors(runner, NS(num_blocks=1), raw, lambda *_: {})
@@ -116,6 +120,8 @@ def test_writer_uses_loaded_head_scalar_and_preserves_exact_window(clip, expecte
     (8, False, "attention_cv_official_decode_out"),
     (256, False, "attention_cv_official_cluster4_out"),
     (8192, False, "attention_cv_official_cluster16_out"),
+    (256, False, "attention_cv_official_finite_cluster4_out"),
+    (8192, False, "attention_cv_official_finite_cluster16_out"),
 ])
 def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypatch, n, later, reader):
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order as forward
@@ -124,20 +130,22 @@ def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypat
 
     def check_writer(ops, state, *args, **kwargs):
         state.key_clip_ratio = .945
-        old_store = ops.store_aligned_int2_out
+        old_store = ops.store_aligned_int2_runs_out
 
         def check_scalar(*values):
-            assert values[-2:] == (.945, .92)
-            seen.append(values[-2])
+            assert values[4].numel() == n
+            assert values[-4:] == (.945, .92, 3, None)
+            seen.append(values[-4])
             return old_store(*values)
 
-        monkeypatch.setattr(ops, "store_aligned_int2_out", check_scalar)
+        monkeypatch.setattr(ops, "store_aligned_int2_runs_out", check_scalar)
         return original(ops, state, *args, **kwargs)
 
     monkeypatch.setattr(official_math, "store_rotated", check_writer)
     forward(n, 1, 1, n, 16, later, True, True, True,
             _member_pipeline=True, _c16_l1=True, _bf16_expected=reader,
-            _aligned=True, _official=True)
+            _aligned=True, _official=True,
+            _bundle={"experimental_cluster_finite_fastpath": "_finite_" in reader})
     assert seen == [.945]
 
 

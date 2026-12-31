@@ -4,12 +4,11 @@ from pathlib import Path
 import sys
 import signal
 import subprocess
-import time
 import pytest
 from tools.phase import run_phase
 from tools import phase
 from tools.environment import compare_integrity, file_fingerprint
-from tools.build_ops import normalize_soc, cann_root, clear_owned_build
+from tools.build_ops import normalize_soc, clear_owned_build
 from tools.target_cli import serve_argv, target_env
 from tools.prepare_rotations import model_geometry
 
@@ -162,7 +161,8 @@ def test_target_command_preserves_graph_mtp_and_dtype(tmp_path):
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({
-        "model_type": "qwen3_next",
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
         "text_config": {
             "num_hidden_layers": 64,
             "full_attention_interval": 4,

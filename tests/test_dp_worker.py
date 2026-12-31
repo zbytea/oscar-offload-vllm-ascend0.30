@@ -88,7 +88,7 @@ def test_worker_identity_survives_dense_dp_reset(replica, monkeypatch, capsys, d
 @pytest.mark.parametrize("dp", [1, 2, 4, 8])
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 def test_dense_mtp_compaction_uses_only_the_replica_tp_group(replica, monkeypatch, dp, tp):
-    model, ctx, inputs, call, seen = _case(monkeypatch, release=True)
+    model, ctx, inputs, call, seen = _case(monkeypatch)
     model.vllm_config.parallel_config = replica(dp, dp - 1, tp)
     layer = model.model.layers[0]
     layer.use_attn_reduce_scatter_for_moe = False

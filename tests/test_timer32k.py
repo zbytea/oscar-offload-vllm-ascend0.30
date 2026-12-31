@@ -23,7 +23,8 @@ def config_file(tmp_path):
     model = tmp_path / "model"
     model.mkdir(exist_ok=True)
     (model / "config.json").write_text(json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}))
-    config["model"] = str(model)
+    config.update(model=str(model), enable_prefix_caching=False)
+    config.pop("kv_offload", None)
     path = tmp_path / "target.json"
     path.write_text(json.dumps(config))
     return path

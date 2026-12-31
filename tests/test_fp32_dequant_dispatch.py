@@ -12,7 +12,6 @@ from oscar_ascend.integration import aligned_math, official_math
 from oscar_ascend.integration.metadata import OscarMetadata
 from oscar_ascend.integration.mixed_decode_split import _slice_metadata
 from oscar_ascend.integration.runtime_api import OscarReadinessError
-from oscar_ascend.runtime import AscendRuntimeProvider
 
 
 def config(policy="fp32_metadata"):
@@ -45,19 +44,17 @@ def test_invalid_policy_or_missing_math_contract_does_not_hide_errors(fault):
 
 
 @pytest.mark.parametrize("policy", ["fp32_metadata", "native_phase"])
-@pytest.mark.parametrize("n,later,capture,reader", [
-    (8, False, False, "attention_cv_official_decode_out"),
-    (8, True, False, "attention_cv_official_decode_q1_out"),
-    (256, False, False, "attention_cv_official_cluster4_out"),
-    (8192, False, False, "attention_cv_official_cluster16_out"),
-    (8, False, True, "attention_cv_official_decode_out"),
+@pytest.mark.parametrize("n,later,capture,finite,reader", [
+    (8, False, False, False, "attention_cv_official_decode_out"),
+    (8, True, False, False, "attention_cv_official_decode_q1_out"),
+    (256, False, False, False, "attention_cv_official_cluster4_out"),
+    (8192, False, False, False, "attention_cv_official_cluster16_out"),
+    (256, False, False, True, "attention_cv_official_finite_cluster4_out"),
+    (8192, False, False, True, "attention_cv_official_finite_cluster16_out"),
+    (8, False, True, False, "attention_cv_official_decode_out"),
 ])
-def test_real_forward_passes_policy_mode_to_every_reader_and_capture(monkeypatch, policy, n, later, capture, reader):
+def test_real_forward_passes_policy_mode_to_every_reader_and_capture(monkeypatch, policy, n, later, capture, finite, reader):
     import test_runtime
-    initialize = AscendRuntimeProvider.__init__
-    def init(provider, selected=None):
-        initialize(provider, {**selected, "oscar_dequant_policy": policy})
-    monkeypatch.setattr(AscendRuntimeProvider, "__init__", init)
     from_common = test_runtime.from_common
     monkeypatch.setattr(test_runtime, "from_common", lambda *a, **kw:
                         replace(from_common(*a, **kw), capture_origin=capture))
@@ -75,7 +72,9 @@ def test_real_forward_passes_policy_mode_to_every_reader_and_capture(monkeypatch
     monkeypatch.setattr(official_math, "rotate_inputs", inspect)
     test_runtime.test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(
         n, 1, 1, n, 16, later, True, True, True, _member_pipeline=True,
-        _c16_l1=True, _bf16_expected=reader, _aligned=True, _official=True)
+        _c16_l1=True, _bf16_expected=reader, _aligned=True, _official=True,
+        _bundle={"oscar_dequant_policy": policy,
+                 "experimental_cluster_finite_fastpath": finite})
     assert seen == [expected]
 
 

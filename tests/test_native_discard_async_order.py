@@ -8,9 +8,11 @@ The no-event negative control must expose the mutable-source race.
 from contextlib import contextmanager
 from types import MethodType, SimpleNamespace
 
+import pytest
 import torch
 
 from oscar_ascend.integration.draft_discard import native_draft_scope, later_draft_slot_copy
+from reference_paths import VLLM
 from test_runtime_native import definitions
 
 
@@ -65,6 +67,11 @@ class TensorView:
         assert stride == 1
         return TensorView(self.values, self.dtype, self.queue, self.offset + start, end - start)
 
+    def pin_memory(self):
+        # CpuGpuBuffer has already allocated a pinned CPU source.
+        assert self.queue is None
+        return self
+
     def read_at_execution(self):
         return self.values[self.offset:self.offset + self.numel()]
 
@@ -85,10 +92,11 @@ class TensorView:
         return self
 
 
-def test_native_prep_event_protects_delayed_mask_copy_and_later_device_reads(monkeypatch):
-    native = definitions("references/vllm/vllm/v1/utils.py", "native_delayed_mask_copy", set(),
-        {"torch": torch}, monkeypatch, methods=[("CpuGpuBuffer", "copy_to_gpu")])
-    runner_native = definitions("references/vllm/vllm/v1/worker/gpu_model_runner.py",
+@pytest.mark.parametrize("pin_memory", [True, False])
+def test_native_prep_event_protects_delayed_mask_copy_and_later_device_reads(monkeypatch, pin_memory):
+    native = definitions(VLLM + "v1/utils.py", "native_delayed_mask_copy", set(),
+        {"torch": torch, "PIN_MEMORY": pin_memory}, monkeypatch, methods=[("CpuGpuBuffer", "copy_to_gpu")])
+    runner_native = definitions(VLLM + "v1/worker/gpu_model_runner.py",
         "native_delayed_prep_event", set(), {"contextmanager": contextmanager}, monkeypatch,
         methods=[("GPUModelRunner", "synchronize_input_prep")])
     real_is_tensor = torch.is_tensor

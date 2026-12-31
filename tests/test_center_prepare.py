@@ -78,6 +78,7 @@ def forbid_capture(*args):
 
 def test_candidate_enables_center_baseline_native_restore_shared_without_argv_changes():
     base = json.loads((install_serve.ROOT / 'configs/target.json').read_text())
+    base.pop('kv_offload', None)  # Compare rotation options with identical KV transfer settings.
     candidate = variant_config(base, 'candidate')
     assert candidate['rotation_variant'] == 'perhead_center'
     assert 'rotation_k_clip' not in candidate

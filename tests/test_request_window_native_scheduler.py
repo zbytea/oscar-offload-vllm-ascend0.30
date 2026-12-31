@@ -11,12 +11,12 @@ import pytest
 from oscar_ascend import plugin, runtime
 from oscar_ascend.integration.native_token_budget import NativeTokenBudgetRuntime
 from oscar_ascend.integration.runtime_api import OscarReadinessError
-from test_request_windows import NotificationTests
+import test_request_windows
 from test_request_window_integration import configuration
 from test_bounded_whole_prefill_native import native_class, Request
 
 
-class NativeNotificationTests(NotificationTests):
+class NativeNotificationTests(test_request_windows.NotificationTests):
     """Repeat actual forced reset/error contracts without any mixin scheduler."""
 
     def setUp(self):
@@ -48,12 +48,12 @@ def test_real_native_scheduler_keeps_chunk_budget_and_async_results(monkeypatch,
     cls = native_class()
     base = cls.__mro__[1]
     control = cls(waiting=[Request("a"), Request("b")])
-    control.max_num_scheduled_tokens = budget
+    control.max_num_scheduled_tokens = control.scheduler_config.max_num_batched_tokens = budget
     expected = [control.schedule(), control.schedule()]
     monkeypatch.setattr(plugin, "_request_windows_configured", lambda: True)
     plugin._patch_request_window_scheduler(NS(Scheduler=base))
     actual = cls(waiting=[Request("a"), Request("b")])
-    actual.max_num_scheduled_tokens = budget
+    actual.max_num_scheduled_tokens = actual.scheduler_config.max_num_batched_tokens = budget
     original_config = actual.scheduler_config
     try:
         for reference in expected:
@@ -62,7 +62,7 @@ def test_real_native_scheduler_keeps_chunk_budget_and_async_results(monkeypatch,
             assert result.total_num_scheduled_tokens <= budget
             assert result.scheduled_spec_decode_tokens == reference.scheduled_spec_decode_tokens
             assert result.preempted_req_ids == reference.preempted_req_ids
-            assert actual.max_num_scheduled_tokens == budget
+            assert actual.max_num_scheduled_tokens == actual.scheduler_config.max_num_batched_tokens == budget
             assert actual.scheduler_config is original_config
         assert type(actual) is cls
     finally:

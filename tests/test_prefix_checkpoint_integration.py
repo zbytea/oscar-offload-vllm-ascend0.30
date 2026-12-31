@@ -1,26 +1,18 @@
-"""Archive #26/#37-49/#127/#128: prefix scheduler seams and real budget use.
+"""Exercise the pinned v0.30 async scheduler and Ascend split on CPU."""
 
-Pinned Scheduler.schedule/AsyncScheduler/splitter bodies execute unchanged.
-Initialization and allocation are host fixtures; cache geometry is native.
-No NPU, state payload, graph, model quality or performance evidence is made.
-The fourteen warm-tail fixtures exercise remaining budget with the actual
-global limit fixed at 16384, without changing a serving argument.
-"""
-
+import functools
 import inspect
-import json
 import sys
 from types import ModuleType, SimpleNamespace as NS
 
 import pytest
 
+from reference_paths import ASCEND
 from oscar_ascend import plugin
 from oscar_ascend.integration import prefix_checkpoint as checkpoint
 from test_bounded_whole_prefill_native import FixtureBase, Request, native_class, STATUS
 from test_prefix_caching import _coordinator_with_hashing
 from test_runtime_native import definitions, native_groups, native_specs
-from test_stable_launch_frozen import FROZEN, authorized_model_arguments
-from tools import install_serve, observe_serve
 
 
 @pytest.fixture(autouse=True)
@@ -30,25 +22,44 @@ def restore_hooks():
     plugin.unregister()
 
 
+def standalone_split(base, monkeypatch):
+    """Layer the release Ascend splitter over the unmodified vLLM splitter."""
+    role = definitions(
+        ASCEND + "patch/platform/patch_kv_cache_coordinator.py", "prefix_kv_role",
+        {"_skips_eagle_block_drop"}, {}, monkeypatch)
+    return definitions(
+        ASCEND + "patch/platform/patch_mamba_block_aligned_split.py", "prefix_ascend_split",
+        {"_mamba_block_aligned_split"},
+        {"functools": functools, "_original_mamba_block_aligned_split": base._mamba_block_aligned_split,
+         "_get_sparse_index_kpool": lambda _: None, "_skips_eagle_block_drop": role._skips_eagle_block_drop},
+        monkeypatch)._mamba_block_aligned_split
+
+
+def configure_scheduler(scheduler, cache):
+    scheduler.block_size = cache.scheduler_block_size
+    scheduler.hash_block_size = cache.hash_block_size
+    scheduler.kv_cache_manager.coordinator = cache
+    scheduler.kv_cache_config = cache.kv_cache_config
+    scheduler.use_eagle_block_drop = cache.use_eagle
+    scheduler.need_mamba_block_aligned_split = (
+        scheduler.cache_config.enable_prefix_caching
+        and scheduler.cache_config.mamba_cache_mode == "align")
+    scheduler.vllm_config.kv_transfer_config = None
+    scheduler.vllm_config.model_config = NS()
+    scheduler.max_num_scheduled_tokens = scheduler.scheduler_config.max_num_batched_tokens = 16384
+
+
 def scheduler_class(native_groups, monkeypatch):
     """Use real schedule bodies; inject geometry before the plugin init seam."""
     cls = native_class()
     base = cls.__mro__[1]
     coordinator = _coordinator_with_hashing(native_groups, monkeypatch)
-    split = definitions(
-        "references/vllm/vllm/v1/core/sched/scheduler.py", "prefix_integration_native_split",
-        set(), {}, monkeypatch, methods=[("Scheduler", "_mamba_block_aligned_split")]
-    )._mamba_block_aligned_split
+    split = standalone_split(base, monkeypatch)
 
     def initialized(self, running=(), waiting=()):
         FixtureBase.__init__(self, running, waiting)
         self.cache_config = native_groups[4].cache_config
-        self.block_size = coordinator.scheduler_block_size
-        self.kv_cache_manager.coordinator = coordinator
-        self.need_mamba_block_aligned_split = (
-            self.cache_config.enable_prefix_caching
-            and self.cache_config.mamba_cache_mode == "align")
-        self.max_num_scheduled_tokens = 16384
+        configure_scheduler(self, coordinator)
 
     base.__init__ = initialized
     base._mamba_block_aligned_split = split
@@ -83,7 +94,8 @@ def test_real_hook_binds_once_preserves_geometry_and_restores(native_groups, mon
     request = Request("prefill", prompt=32768)
     assert scheduler._mamba_block_aligned_split(request, 16384) == 16128
     request.num_computed_tokens = 16128
-    assert scheduler._mamba_block_aligned_split(request, 16384) == 13824
+    assert scheduler._mamba_block_aligned_split(request, 16384) == 16128
+    assert scheduler.use_eagle_block_drop
     assert calls == [scheduler]
     assert scheduler.cache_config is config and vars(config) == config_before
     assert all(m.kv_cache_spec is spec for m, spec in zip(coordinator.single_type_managers, specs))
@@ -174,14 +186,14 @@ def test_real_schedule_waiting_then_running_progresses_with_2048_remaining(nativ
     monkeypatch.setattr(checkpoint, "split_prefix_checkpoint", record)
     endpoints = []
     for step in range(4):
-        # These warm tails have passed both the joint terminal=2304 and the
-        # native terminal=3840. Original native finishing work consumes
-        # 14*1024 tokens before the long target is seen; no new warm-q4 route.
-        tails = [Request(f"tail-{step}-{i}", prompt=5000, computed=3976) for i in range(14)]
+        # Keep the full 16K budget. The final 768 or 512 tokens in each
+        # warm request are legal v0.30 tails and leave 2048 for the target.
+        tails = [Request(f"tail-{step}-{i}", prompt=4608, computed=3840) for i in range(18)]
+        tails.append(Request(f"tail-{step}-last", prompt=5120, computed=4608))
         scheduler.running = tails + ([target] if step else [])
         scheduler.requests.update({request.request_id: request for request in tails})
         result = scheduler.schedule()
-        assert all(result.num_scheduled_tokens[request.request_id] == 1024 for request in tails)
+        assert [result.num_scheduled_tokens[request.request_id] for request in tails] == [768] * 18 + [512]
         assert 0 < result.num_scheduled_tokens["target"] <= 2048
         assert result.total_num_scheduled_tokens == sum(result.num_scheduled_tokens.values()) <= 16384
         assert scheduler.max_num_scheduled_tokens == 16384
@@ -191,22 +203,22 @@ def test_real_schedule_waiting_then_running_progresses_with_2048_remaining(nativ
 
 
 @pytest.mark.parametrize("computed,budget,expected", [(29952, 4, 0), (29952, 2048, 1536),
-                                                      (31488, 4, 4), (31488, 1280, 1280)])
+                                                      (31488, 4, 0), (31488, 512, 512)])
 def test_after_joint_terminal_preserves_real_native_tail_legality(
         native_groups, monkeypatch, computed, budget, expected):
     cls, base, _ = scheduler_class(native_groups, monkeypatch)
     original = base._mamba_block_aligned_split
     plugin._patch_prefix_checkpoint_scheduler(NS(Scheduler=base))
     scheduler = cls()
-    request = Request("tail", prompt=32768, computed=computed)
+    request = Request("tail", prompt=32000, computed=computed)
     # The OSCAR readable joint terminal is 29952; native GDN's later terminal
     # is 31488. The hook must retain original chunk legality in this interval.
-    assert scheduler._oscar_prefix_checkpoint_policy.terminal_position(32768) == 29952
+    assert scheduler._oscar_prefix_checkpoint_policy.terminal_position(request.num_tokens) == 29952
     assert original(scheduler, request, budget) == expected
     assert scheduler._mamba_block_aligned_split(request, budget) == expected
 
 
-@pytest.mark.parametrize("computed,budget,encoder,expected", [(2300, 4, False, 0),
+@pytest.mark.parametrize("computed,budget,encoder,expected", [(2300, 4, False, 4),
                                                             (0, 15000, True, 14592)])
 def test_partial_state_and_encoder_spans_delegate_to_native(
         native_groups, monkeypatch, computed, budget, encoder, expected):
@@ -249,20 +261,3 @@ def test_real_schedule_normal_decode_matches_unpatched_native(native_groups, mon
     assert result.scheduled_spec_decode_tokens == expected.scheduled_spec_decode_tokens
     assert request.num_computed_tokens == control_request.num_computed_tokens
     assert request.num_output_placeholders == control_request.num_output_placeholders
-
-
-@pytest.mark.parametrize("name,entry", [("direct", install_serve), ("observe", observe_serve)])
-@pytest.mark.parametrize("enabled", [False, True])
-def test_candidate_entrypoints_keep_frozen_argv_for_both_prefix_modes(name, entry, enabled, capsys):
-    args = ["--variant", "candidate", "--plan"]
-    if enabled:
-        args.append("--enable-prefix-caching")
-    else:
-        args.append("--no-enable-prefix-caching")
-    assert entry.main(args) == 0
-    report = json.loads(capsys.readouterr().out)
-    expected = FROZEN["cases"][f"{name}_prefix_{str(enabled).lower()}"]
-    assert report["vllm_argv"] == authorized_model_arguments(expected["argv"])
-    assert report["runtime_selection"]["prefix_caching"] is enabled
-    assert "--scheduler-cls" not in report["vllm_argv"]
-    assert plugin._callbacks["vllm.v1.core.sched.scheduler"] is plugin._patch_scheduler

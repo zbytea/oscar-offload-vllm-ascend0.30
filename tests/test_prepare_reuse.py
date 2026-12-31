@@ -15,6 +15,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from reference_paths import VLLM
+
 from oscar_ascend.integration.current_attention import _empty_current_source_ranges
 from oscar_ascend.integration.metadata import OscarMetadata
 from oscar_ascend.integration.prepare_reuse import (
@@ -261,7 +263,7 @@ def test_nonboolean_flag_rejected():
 
 def test_pinned_native_context_identity_separates_reentry_with_same_metadata(monkeypatch):
     from test_runtime_native import definitions
-    native = definitions("references/vllm/vllm/forward_context.py", "native_reuse_context",
+    native = definitions(VLLM + "forward_context.py", "native_reuse_context",
         {"create_forward_context", "override_forward_context", "get_forward_context"},
         {"ForwardContext": SimpleNamespace, "CUDAGraphMode": SimpleNamespace(NONE=object()),
          "contextmanager": contextmanager, "_forward_context": None}, monkeypatch)

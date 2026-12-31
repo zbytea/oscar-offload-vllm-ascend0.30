@@ -23,10 +23,19 @@ def config_file(tmp_path):
     model = tmp_path / "model"
     model.mkdir(exist_ok=True)
     (model / "config.json").write_text(json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}))
-    config["model"] = str(model)
+    # The diagnostic requires an uncached 32K prompt and a fixed prefill budget.
+    config.update(model=str(model), enable_prefix_caching=False, kv_offload={"enabled": False},
+                  use_native_token_budget=False, max_num_batched_tokens=16384)
     path = tmp_path / "target.json"
     path.write_text(json.dumps(config))
     return path
+
+
+def test_cached_prompts_are_rejected_for_c16_breakdown(tmp_path):
+    config = json.loads(config_file(tmp_path).read_text())
+    config["enable_prefix_caching"] = True
+    with pytest.raises(ValueError, match="APC-off"):
+        runner.validate_config(config, 16)
 
 
 def completed(rows, output_tokens):

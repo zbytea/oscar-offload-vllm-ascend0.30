@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 import time
 import unittest
 
+from reference_paths import VLLM
 from oscar_ascend.request_windows import (
     INVALID_EPOCH, INVALID_SLOT, MAX_EPOCH, PreemptionNotificationMixin,
     RequestWindowLeases, WindowLeaseError,
@@ -26,10 +27,10 @@ def output(*, new=(), resumed=(), finished=(), preempted=(), total_tokens=1):
 
 
 def native_scheduler_methods():
-    path = ROOT / "references/vllm/vllm/v1/core/sched/scheduler.py"
+    path = ROOT / (VLLM + "v1/core/sched/scheduler.py")
     tree = ast.parse(path.read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Scheduler")
-    names = {"_preempt_request", "reset_prefix_cache"}
+    names = {"_preempt_request", "reset_prefix_cache", "_request_blocks_can_be_freed", "_free_request_blocks"}
     nodes = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     if {node.name for node in nodes} != names:
         raise AssertionError("pinned native scheduler methods changed")
@@ -131,10 +132,14 @@ class NotificationTests(unittest.TestCase):
         native = native_scheduler_methods()
 
         class Native:
+            _request_blocks_can_be_freed = native["_request_blocks_can_be_freed"]
+            _free_request_blocks = native["_free_request_blocks"]
             _preempt_request = native["_preempt_request"]
             reset_prefix_cache = native["reset_prefix_cache"]
 
             def __init__(self):
+                self.defer_block_free = False
+                self.reset_preempted_req_ids = set()
                 self.running = []
                 self.freed = []
                 self.waiting_ids = []
@@ -147,7 +152,8 @@ class NotificationTests(unittest.TestCase):
                 self.fail_schedule = False
                 self.preempt_during_schedule = None
 
-            def schedule(self):
+            def schedule(self, throttle_prefills=False):
+                self.throttle = throttle_prefills
                 if self.fail_schedule:
                     raise RuntimeError("native schedule failed")
                 ordinary = set()
@@ -170,6 +176,9 @@ class NotificationTests(unittest.TestCase):
         req.request_id, req.status = request_id, "running"
         req.num_computed_tokens, req.spec_token_ids = 100, [1, 2, 3]
         req.num_preemptions, req.num_output_placeholders = 0, 4
+        req.num_in_flight_tokens = 4
+        req.num_stale_output_tokens = 0
+        req.drop_stale_output = False
         return req
 
     def test_actual_native_forced_reset_notifies_without_new_transport_field(self):
@@ -178,8 +187,13 @@ class NotificationTests(unittest.TestCase):
         scheduler.running = [a, b]
         self.assertTrue(scheduler.reset_prefix_cache(reset_running_requests=True))
         self.assertEqual(scheduler.freed, ["b", "a"])
-        self.assertEqual((a.status, a.num_computed_tokens, a.spec_token_ids, a.async_tokens_to_discard), ("preempted", 0, [], 4))
-        notice = scheduler.schedule()
+        self.assertEqual((a.status, a.num_computed_tokens, a.spec_token_ids, a.num_stale_output_tokens),
+                         ("preempted", 0, [], 4))
+        self.assertTrue(a.drop_stale_output)
+        self.assertEqual(a.num_output_placeholders, 0)
+        self.assertEqual(scheduler.waiting_ids, ["a", "b"])
+        notice = scheduler.schedule(True)
+        self.assertTrue(scheduler.throttle)
         self.assertEqual(notice.preempted_req_ids, {"a", "b"})
         self.assertEqual(scheduler.schedule().preempted_req_ids, set())
         # Draining future events must not mutate an already-returned output.

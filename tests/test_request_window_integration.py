@@ -10,22 +10,24 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
-from types import MethodType, SimpleNamespace as NS
+from types import SimpleNamespace as NS
 
 import pytest
 import torch
 
+from reference_paths import ASCEND, VLLM
 from oscar_ascend import plugin
 from oscar_ascend.ops import loader
 from oscar_ascend.runtime import (AscendRuntimeProvider, RequestWindowSidecar,
                                  REQUEST_WINDOW_CAPABILITIES)
 from oscar_ascend.request_window_storage import FixedWindowMap
+from oscar_ascend.integration.cache_release import reshape_release_states
 from oscar_ascend.integration.runtime_api import OscarReadinessError
 from oscar_ascend.integration.metadata import (
     OscarMetadata, OscarMetadataError, GraphMetadataBindings, slice_window_map,
 )
 from oscar_ascend.integration.mixed_decode_split import _slice_metadata
-from tests.test_runtime_native import native_specs, definitions
+from test_runtime_native import native_specs, definitions
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,7 +42,7 @@ def configuration():
 
 
 def output(*, new=(), finished=(), preempted=(), resumed=(), cached=()):
-    return NS(scheduled_new_reqs=[NS(req_id=key) for key in new],
+    return NS(kv_cache_block_copies=[], scheduled_new_reqs=[NS(req_id=key) for key in new],
         scheduled_cached_reqs=NS(resumed_req_ids=set(resumed), req_ids=list(cached),
                                 num_computed_tokens=[1] * len(cached)),
         finished_req_ids=set(finished), preempted_req_ids=set(preempted))
@@ -49,8 +51,10 @@ def output(*, new=(), finished=(), preempted=(), resumed=(), cached=()):
 def native_runner_type(base):
     nodes = []
     for filename, owner, method in (
-        ("references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py", "NPUModelRunner", "_update_states"),
-        ("references/vllm/vllm/v1/worker/gpu_model_runner.py", "GPUModelRunner", "synchronize_input_prep"),
+        (ASCEND + "worker/model_runner_v1.py", "NPUModelRunner", "_update_states"),
+        (ASCEND + "worker/model_runner_v1.py", "NPUModelRunner", "_apply_pp_sampled_tokens_from_scheduler_output"),
+        (ASCEND + "worker/model_runner_v1.py", "NPUModelRunner", "_track_tmp_encoder_cache_refs"),
+        (VLLM + "v1/worker/gpu_model_runner.py", "GPUModelRunner", "synchronize_input_prep"),
     ):
         tree = ast.parse((ROOT / filename).read_text())
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner)
@@ -59,7 +63,7 @@ def native_runner_type(base):
                        keywords=[], body=nodes, decorator_list=[])
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])
     ast.fix_missing_locations(module)
-    scope = {"FixtureBase": base, "contextmanager": contextmanager}
+    scope = {"FixtureBase": base, "contextmanager": contextmanager, "get_pp_group": lambda: NS(is_last_rank=True)}
     exec(compile(module, "pinned-native-request-window-seams", "exec"), scope)
     return scope["NPUModelRunner"]
 
@@ -144,12 +148,14 @@ def integrated(monkeypatch, tmp_path):
             return deferred
         def get_kv_cache_spec(self): return {}
         def _allocate_kv_cache_tensors(self, config): return {}
-        def _reshape_kv_cache_tensors(self, config, raw): return {}
+        def _reshape_kv_cache_tensors(self, config, raw, kernel_block_sizes=None): return {}
         def _dummy_run(self): return None
 
     Runner = native_runner_type(Base)
     plugin._patch_runner(NS(NPUModelRunner=Runner))
     runner = Runner()
+    runner.device, runner.tp_rank = "cpu", 0
+    runner.hybrid_with_attn_and_mamba = True
     runner.model_config = NS(max_model_len=config["max_model_len"], model=str(model),
         quantization=None, dtype=torch.bfloat16, revision=None, hf_overrides={})
     runner.compilation_config = NS(static_forward_context=context)
@@ -161,9 +167,10 @@ def integrated(monkeypatch, tmp_path):
                             max_num_seqs=config["max_num_seqs"],
                             max_num_batched_tokens=16384),
         compilation_config=NS(cudagraph_capture_sizes=[512]),
-        parallel_config=NS(), kv_transfer_config=None,
+        parallel_config=NS(data_parallel_index=0, tensor_parallel_size=4), kv_transfer_config=None,
         speculative_config=NS(num_speculative_tokens=3))
     runner.use_async_scheduling, runner.prepare_inputs_event = True, NativeEvent()
+    runner.use_score_encoder_cache = False
     runner.native_updates = 0
     runner.requests = {"a": NS(num_computed_tokens=3, prev_num_draft_len=2)}
     runner.input_batch, runner.next_req_ids = NS(req_ids=[]), []
@@ -302,13 +309,19 @@ def test_dual_reshape_reuses_sidecars_and_shared_map_while_native_gdn_views_stay
     raw = {name: torch.full((2 * 817152,), 37, dtype=torch.int8) for name in x.names}
     raw["gdn"] = raw[x.names[0]]
     before = raw["gdn"][:2 * (30720 + 393216)].clone()
-    native = definitions("references/vllm-ascend/vllm_ascend/worker/model_runner_v1.py",
-        "request_window_native_reshape", set(), {"torch": torch, "math": math, **interface.__dict__},
-        monkeypatch, methods=[("NPUModelRunner", "_get_layer_kv_cache_specs"),
-                             ("NPUModelRunner", "_reshape_kv_cache_tensors")])
-    runner._get_layer_kv_cache_specs = MethodType(native._get_layer_kv_cache_specs, runner)
+    native = definitions(ASCEND + "worker/model_runner_v1.py",
+        "request_window_native_reshape", set(),
+        dict(torch=torch, math=math, get_dtype_size=interface.get_dtype_size,
+             MambaSpec=interface.MambaSpec, AttentionSpec=interface.AttentionSpec,
+             requires_padded_page_layout=lambda _: False, is_deepseek_v41_cache=lambda _: False,
+             is_glm5_next_cache_spec=lambda _: False, AscendSFAIndexerCacheSpec=type("Indexer", (), {})),
+        monkeypatch, methods=[("NPUModelRunner", "_reshape_kv_cache_tensors")])
+    runner._get_layer_kv_cache_specs = lambda _: specs
+    runner.kv_cache_config = config
+    runner._is_c8_mxfp_kv_cache = runner._uses_page_strided_kv_layout = lambda _: False
     runner._kv_cache_spec_attn_group_iterator = lambda: iter(
-        NS(backend=object(), layer_names=g.layer_names, kv_cache_spec=g.kv_cache_spec) for g in groups)
+        NS(kv_cache_group_id=i, backend=object(), layer_names=g.layer_names, kv_cache_spec=g.kv_cache_spec)
+        for i, g in enumerate(groups))
     runner.runner_only_attn_layers, runner.use_compress, runner.device = set(), False, "cpu"
     runner.parallel_config = NS(tensor_parallel_size=4)
     runner.model_config = NS(get_num_attention_heads=lambda parallel: 6)
@@ -317,7 +330,8 @@ def test_dual_reshape_reuses_sidecars_and_shared_map_while_native_gdn_views_stay
     monkeypatch.setattr(x.provider, "_rotations", lambda *_: {name: rotation for name in x.names})
     monkeypatch.setattr(x.provider, "ensure_workspace", lambda *_: NS(geometry=NS(tokens=16384, total_bytes=1)))
     views = x.provider.reshape_kv_cache_tensors(runner, config, raw,
-        lambda cfg, buffers: native._reshape_kv_cache_tensors(runner, cfg, buffers))
+        lambda cfg, buffers: reshape_release_states(
+            runner, native._reshape_kv_cache_tensors, cfg, buffers, [128, native_gdn.block_size]))
     for name in x.names:
         state, sidecar = x.provider.layers[name], x.provider._request_window_layers[name]
         assert views[name].ndim == 1 and views[name].data_ptr() == raw[name].data_ptr()

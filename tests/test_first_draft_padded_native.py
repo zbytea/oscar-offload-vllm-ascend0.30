@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from oscar_ascend.integration.metadata import from_common
+from reference_paths import ASCEND, VLLM
 from test_runtime_native import definitions
 
 
@@ -22,6 +23,9 @@ class Common(SimpleNamespace):
     def __init__(self, **kwargs):
         # CommonAttentionMetadata.causal has the native decoder default True.
         kwargs.setdefault("causal", True)
+        for field in ("req_topk_buffer_slots", "req_topk_buffer_active", "req_ids_tensor", "token_to_req"):
+            kwargs.setdefault(field, None)
+        kwargs.setdefault("offload_dummy", False)
         super().__init__(**kwargs)
 
     def batch_size(self):
@@ -33,14 +37,14 @@ class Common(SimpleNamespace):
 def test_native_padded_reject_zero_to_three_preserves_fresh_seven(
         monkeypatch, mrope, async_spec):
     native = definitions(
-        "references/vllm-ascend/vllm_ascend/spec_decode/llm_base_proposer.py",
+        ASCEND + "spec_decode/llm_base_proposer.py",
         "native_padded_first_mtp", set(),
         {"torch": torch, "HAS_TRITON": False, "AscendCommonAttentionMetadata": Common},
         monkeypatch, methods=[
             ("AscendSpecDecodeBaseProposer", "prepare_inputs_padded"),
             ("AscendSpecDecodeBaseProposer", "set_inputs_first_pass")])
     positions_native = definitions(
-        "references/vllm/vllm/v1/spec_decode/llm_base_proposer.py",
+        VLLM + "v1/spec_decode/llm_base_proposer.py",
         "native_padded_first_mtp_positions", set(), {"torch": torch}, monkeypatch,
         methods=[("SpecDecodeBaseProposer", "_set_positions")])
     starts = torch.tensor([0, 4, 8, 12, 16, 23], dtype=torch.int32)
@@ -59,19 +63,22 @@ def test_native_padded_reject_zero_to_three_preserves_fresh_seven(
         positions_cpu=None, num_computed_tokens_cpu=None,
         _num_computed_tokens_cpu=None, attn_state=state, decode_token_per_req=4,
         is_prefilling=torch.tensor([False, False, False, False, True]),
+        req_ids_tensor=torch.arange(5), token_to_req=torch.arange(5).repeat_interleave(starts.diff()),
+        req_topk_buffer_slots=torch.arange(5), req_topk_buffer_active=torch.ones(5, dtype=torch.bool),
         max_query_len=7, max_seq_len=404)
     metadata_fields = (
         "query_start_loc", "query_start_loc_cpu", "seq_lens",
-        "_seq_lens_cpu", "seq_lens_cpu_upper_bound", "slot_mapping", "positions")
+        "_seq_lens_cpu", "seq_lens_cpu_upper_bound", "slot_mapping", "positions",
+        "req_ids_tensor", "token_to_req", "req_topk_buffer_slots", "req_topk_buffer_active")
     before = {name: getattr(common, name).clone() for name in metadata_fields}
     proposer = SimpleNamespace(
         arange=torch.arange(32), pcp_size=1, needs_extra_input_slots=False,
-        runner=SimpleNamespace(pcp_manager=None, actual_seq_lengths_q=starts[1:].tolist(),
+        runner=SimpleNamespace(dcp_manager=None, actual_seq_lengths_q=starts[1:].tolist(),
                                attn_state=state, decode_token_per_req=4),
         input_ids=torch.full((23,), -99, dtype=torch.int32),
         hidden_states=torch.empty(23, 2), positions=torch.empty(23, dtype=torch.int64),
         mrope_positions=torch.empty(3, 23, dtype=torch.int64),
-        uses_mrope=mrope, uses_xdrope_dim=0, draft_uses_xdrope_dim=0,
+        uses_mrope=mrope,
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(uses_mrope=mrope)))
     proposer._set_positions = MethodType(positions_native._set_positions, proposer)
     spec = SimpleNamespace(cu_num_draft_tokens=torch.tensor([3, 6, 9, 12, 12]))

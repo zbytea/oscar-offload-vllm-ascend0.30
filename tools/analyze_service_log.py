@@ -21,7 +21,7 @@ ENGINE = re.compile(
     r"Avg prompt throughput: (?P<prompt>[\d.]+) tokens/s, "
     r"Avg generation throughput: (?P<generation>[\d.]+) tokens/s, "
     r"Running: (?P<running>\d+) reqs, Waiting: (?P<waiting>\d+) reqs, "
-    r"GPU KV cache usage: (?P<kv>[\d.]+)%, "
+    r"(?:GPU|NPU) KV cache usage: (?P<kv>[\d.]+)%, "
     r"Prefix cache hit rate: (?P<prefix>[\d.]+)%"
 )
 SPEC = re.compile(
