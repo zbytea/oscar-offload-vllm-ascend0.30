@@ -52,6 +52,9 @@ class RequestSnapshot:
     known_tokens: int
     known_prefix_digest: str
     mamba_mode: str
+    # A private swap can include interior pages from a packed_v2 PC load.
+    # Remember logical positions before their physical IDs can be recycled.
+    missing_recent: tuple[tuple[int, int], ...] = ()
 
     @property
     def identity(self) -> tuple[str, int, int, int]:
@@ -104,6 +107,90 @@ class _RequestRecord:
     branch_context: BranchTransition | None = None
 
 
+class PrefixWindowGuard:
+    """Keep packed-only FULL pages usable as history, never as endpoints.
+
+    A shared prefix load includes exact sink rows on page zero and exact
+    recent rows only at the final page. Native APC indexes FULL and GDN
+    separately. It can later select a shorter GDN checkpoint from a different
+    request and make an interior page the new terminal. Reconcile that hit
+    again with a shorter limit, without splicing in an arbitrary duplicate.
+    """
+
+    def __init__(self, coordinator):
+        self.coordinator = coordinator
+        self.pool = coordinator.block_pool
+        self.alignment = coordinator.lcm_block_size
+        self.full = tuple(
+            (gid, manager.block_size)
+            for gid, manager in enumerate(coordinator.single_type_managers)
+            if hasattr(manager.kv_cache_spec, "storage_block_size"))
+        if not self.full:
+            raise OffloadLifecycleError("prefix restore needs physical OSCAR FULL groups")
+        self.missing: set[int] = set()
+        self.native_lookup = coordinator.find_longest_cache_hit
+        # This connector's scheduler only. Native allocation, cache insertion,
+        # block ordering and request ownership stay under the v0.30 coordinator.
+        coordinator.find_longest_cache_hit = self.find_longest_cache_hit
+
+    def close(self):
+        if self.coordinator.find_longest_cache_hit == self.find_longest_cache_hit:
+            self.coordinator.find_longest_cache_hit = self.native_lookup
+
+    def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
+        result = self.native_lookup(block_hashes, max_cache_hit_length)
+        if not self.missing:
+            return result
+        blocks, hit, uncached = result
+        longest = hit + uncached
+        while hit:
+            if hit % self.alignment:
+                raise OffloadLifecycleError("local prefix is not a joint FULL/GDN checkpoint")
+            # Skip a run of packed-only pages in one pass over the existing
+            # FULL result. Only the native lookup can select an earlier GDN.
+            limit = hit
+            while limit and any(blocks[gid][limit // width - 1].block_id in self.missing
+                                for gid, width in self.full):
+                limit -= self.alignment
+            if limit == hit:
+                break
+            blocks, hit, _ = self.native_lookup(block_hashes, limit)
+        # Preserve the original junction for native checkpoint scheduling.
+        # The connector can still restore a longer external endpoint.
+        return blocks, hit, longest - hit
+
+    def snapshot(self, block_ids):
+        return tuple((gid, logical) for gid, _ in self.full
+                     for logical, page in enumerate(block_ids[gid]) if page in self.missing)
+
+    def _reused(self, block):
+        self.missing.discard(block.block_id)
+
+    def restoring(self, plan, snapshot):
+        from .plans import first_load_page
+
+        pages = []
+        for gid, width in self.full:
+            first = first_load_page(plan, width)
+            count = (plan.committed_tokens + width - 1) // width
+            if snapshot is None:
+                positions = range(first, count - 1)
+            else:
+                positions = (index for group, index in snapshot.missing_recent
+                             if group == gid and first <= index < count)
+            for index in positions:
+                block = self.pool.blocks[plan.block_ids[gid][index]]
+                if block.is_null or block.ref_cnt <= 0 or index == count - 1:
+                    raise OffloadLifecycleError("invalid packed-only restore destination")
+                pages.append(block)
+        if pages:
+            # Neither pin the page in HBM nor forget the marker when the
+            # request ends. Native callbacks fire on actual reuse or reset.
+            self.pool.touch(pages)
+            self.pool.unpin_blocks(pages, self._reused)
+            self.missing.update(block.block_id for block in pages)
+
+
 class OffloadSchedulerState:
     """Metadata only: all admission, allocation, free and ordering stay native.
 
@@ -128,6 +215,7 @@ class OffloadSchedulerState:
         self.on_snapshot_released = None
         self.on_request_retired = None
         self.suppress_preemption = False
+        self.window_guard = None
         parallel = scheduler.parallel_config
         self.world_size = (int(parallel.tensor_parallel_size)
                            * int(getattr(parallel, "pipeline_parallel_size", 1)))
@@ -185,6 +273,7 @@ class OffloadSchedulerState:
             request.request_id, record.generation, record.version, self.epoch,
             blocks, int(request.num_computed_tokens), int(request.num_prompt_tokens),
             len(tokens), token_digest(tokens), mode,
+            self.window_guard.snapshot(blocks) if self.window_guard else (),
         )
         self._release_snapshot(record)
         record.snapshot = snapshot

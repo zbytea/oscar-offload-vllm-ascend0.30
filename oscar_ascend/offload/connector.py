@@ -30,17 +30,19 @@ from .identity import build_namespace_identity
 from .plans import (
     PayloadPlan,
     expected_keys,
+    first_load_page,
     full_layer_groups,
     gdn_layer_chunks,
     group_sink_tokens,
     object_key,
     packed_full_key,
     packed_gdn_key,
+    payload_key_sets,
     prefix_identity,
     prefix_plan,
     snapshot_key,
 )
-from .scheduler import (OffloadSchedulerState, RequestSnapshot, SnapshotAck,
+from .scheduler import (OffloadSchedulerState, PrefixWindowGuard, RequestSnapshot, SnapshotAck,
                         OffloadLifecycleError, freeze_block_ids, token_digest)
 from .state import WorkerCheckpointTracker, reset_restored_cursor
 from .transport import ByteSegment, TransferObject, StrictMemcacheTransport, TransferError
@@ -116,6 +118,9 @@ class OscarOffloadHandshake(KVConnectorHandshakeMetadata):
     rank: int
     world_size: int
     dp_index: int
+    # Local block tables must agree within an engine. This mapping is not
+    # part of packed_v2 keys, which address the same states by layer name.
+    layer_groups: tuple[tuple[str, int], ...]
 
 
 class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
@@ -215,6 +220,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.scheduler_state = OffloadSchedulerState(scheduler)
         self.scheduler_state.on_snapshot_released = self._discard_swap
         self.scheduler_state.on_request_retired = self._retire_request
+        cache = getattr(scheduler, "cache_config", None)
+        if getattr(cache, "enable_prefix_caching", False) and cache.mamba_cache_mode == "align":
+            self.scheduler_state.window_guard = PrefixWindowGuard(scheduler.kv_cache_manager.coordinator)
 
     def _discard_swap(self, identity):
         record = self._swap_payloads.get(identity)
@@ -294,7 +302,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def get_handshake_metadata(self):
         if self.namespace is None:
             raise OffloadLifecycleError("offload handshake preceded physical cache registration")
-        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size, self.dp_index)
+        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size,
+                                     self.dp_index, tuple(sorted(self._group_for_layer.items())))
 
     def set_xfer_handshake_metadata_pp_aware(self, metadata):
         values = tuple(metadata.values())
@@ -308,6 +317,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if any((v.namespace, v.geometry, v.world_size) !=
                (first.namespace, first.geometry, self.world_size) for v in values):
             raise OffloadLifecycleError("TP workers disagree on PT/math/physical cache identity")
+        expected = tuple(sorted(self._group_for_layer.items()))
+        if any(v.layer_groups != expected for v in values):
+            raise OffloadLifecycleError("scheduler and TP workers disagree on local layer-to-group mapping")
         self.namespace, self.geometry = first.namespace, first.geometry
 
     def register_kv_caches(self, kv_caches):
@@ -478,14 +490,15 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 or manifest.get("prefix_view") != self._prefix_view
                 or manifest.get("index_key") != index_key
                 or manifest.get("committed_tokens") != plan.committed_tokens
-                or not isinstance(manifest.get("base_key"), str)
-                or not manifest["base_key"].startswith("prefix/data/")):
+                or manifest.get("base_key") != f"prefix/data/{plan.base_key}"):
             raise TransferError("published prefix manifest has an incompatible identity")
         plan = replace(plan, base_key=manifest["base_key"])
-        keys = expected_keys(self.namespace, self.world_size, plan, self.geometry)
+        keys, reads = payload_key_sets(self.namespace, self.world_size, plan, self.geometry)
         if manifest.get("keys") != list(keys):
             raise TransferError("published prefix manifest has incomplete/mixed payload keys")
-        if all(self.transport.exists(keys)):
+        # Validate the entire immutable manifest, but do not require a remote
+        # replica of pages already supplied by this request's local APC hit.
+        if all(self.transport.exists(reads)):
             return (plan, "hit") if return_status else plan
         return (None, "payload_missing") if return_status else None
 
@@ -516,8 +529,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if limit <= 0:
             self._record_lookup_outcome(request, "terminal_zero", local_tokens=num_computed_tokens, terminal=limit)
             return 0, False
-        # All FULL pages, all GDN components, all TP ranks must exist for the
-        # SAME checkpoint. A missing object is a miss; SDK failures propagate.
+        # The FULL suffix and GDN endpoint must exist on every TP rank at
+        # the same checkpoint. A missing object is a miss; SDK failures propagate.
         counts = range(limit, num_computed_tokens, -policy.alignment_tokens)
         if not counts:
             self._record_lookup_outcome(request, "local_covered", local_tokens=num_computed_tokens, terminal=limit)
@@ -588,6 +601,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             plan = self._prefix_matches.pop(request.request_id)
             self._restores.append(replace(plan, block_ids=freeze_block_ids(blocks)))
+        if self.scheduler_state.window_guard is not None:
+            self.scheduler_state.window_guard.restoring(
+                self._restores[-1], restore.snapshot if restore is not None else None)
         if self.load_async:
             plan = self._restores[-1]
             key = (plan.request_id, plan.generation, plan.version, plan.epoch)
@@ -645,18 +661,24 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     self._hash_block_size(), include_page_hashes=True))
                 published_ends[rid] = (gen, end)
         if prefixes:
-            indexed = [(self._prefix_index_key(plan.base_key), plan) for plan in prefixes]
-            present = self._present_prefix_indices(key for key, _ in indexed)
-            complete = {}
-            for key, plan in indexed:
-                identity = (key, plan.committed_tokens)
-                if key in present and identity not in complete:
-                    complete[identity] = self._read_complete_prefix(key, plan) is not None
-            # This is cache-write deduplication, not a promised restore. A later
-            # lookup revalidates every TP payload if the retained set is evicted.
-            before_dedup = len(indexed)
-            prefixes = [plan for key, plan in indexed
-                        if not complete.get((key, plan.committed_tokens), False)]
+            # A cold index can have multiple producers in one step. Pick the
+            # same source request on every TP rank before dispatching writes.
+            # The index includes the current view and the KV representation.
+            before_dedup = len(prefixes)
+            indexed = {}
+            for plan in prefixes:
+                key = self._prefix_index_key(plan.base_key)
+                first = indexed.setdefault(key, plan)
+                if first is not plan and (
+                    first.base_key != plan.base_key
+                    or first.committed_tokens != plan.committed_tokens
+                    or first.page_hashes != plan.page_hashes
+                ):
+                    raise OffloadLifecycleError("inconsistent shared prefix publication plans")
+            # Never cache misses across steps. Eviction still requires new writes.
+            present = self._present_prefix_indices(indexed)
+            prefixes = [plan for key, plan in indexed.items()
+                        if key not in present or self._read_complete_prefix(key, plan) is None]
             stats = self._get_pc_stats()
             stats["prefixes_scheduled"] += len(prefixes)
             stats["prefixes_deduped"] += before_dedup - len(prefixes)
@@ -761,7 +783,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         gdn_bytes = 0
         for group_index, block_size, layers in full_layer_groups(self.geometry):
             count = math.ceil(plan.committed_tokens / block_size)
-            start = plan.local_tokens // block_size if loading else 0
+            start = first_load_page(plan, block_size) if loading else 0
             full_pages += count - start
             for layer in layers:
                 ids = plan.block_ids[self._group_for_layer[layer["layer_name"]]]
@@ -971,7 +993,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             producer_event.synchronize()
         if not self.load_async:
             # The explicit synchronous mode has no deferred all-TP admission.
-            keys = expected_keys(self.namespace, self.world_size, plan, self.geometry)
+            keys = expected_keys(self.namespace, self.world_size, plan, self.geometry, loading=True)
             if not all(self.transport.exists(keys)):
                 raise TransferError("advertised joint checkpoint was evicted before restore")
         # Async: every rank must size-check and finish its own required data;
@@ -1132,6 +1154,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return result
 
     def shutdown(self):
+        guard = getattr(getattr(self, "scheduler_state", None), "window_guard", None)
+        if guard is not None:
+            guard.close()
         try:
             if self._load_queue is not None:
                 self._load_queue.shutdown()

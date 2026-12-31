@@ -621,7 +621,7 @@ def test_connector_all_tp_receipts_publish_through_rpc_with_one_payload_check(
     sender.world_size = 2
     sender.geometry = (
         {"layer_name": "full", "cache_family": "oscar_full", "storage_block_size": 4},
-        {"layer_name": "gdn", "cache_family": "gdn", "components": [{}, {}]},
+        {"layer_name": "gdn", "cache_family": "gdn", "storage_block_size": 2, "components": [{}, {}]},
     )
     sender._scheduled_loads = {}
     sender._prefix_publications = {}

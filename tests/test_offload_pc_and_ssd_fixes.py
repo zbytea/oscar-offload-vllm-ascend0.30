@@ -8,7 +8,6 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import importlib
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -196,7 +195,9 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
         connector.bind_scheduler(scheduler)
 
         def simulate_worker_publish(meta):
-            receipts = []
+            # The v0.30 worker returns all plans of a rank together. Aggregation
+            # is rank-major, so duplicate plans can conflict before TP completes.
+            by_rank = [[] for _ in range(world_size)]
             for plan in meta.prefixes:
                 index_key = connector._prefix_index_key(plan.base_key, meta.prefix_view)
                 data_plan = replace(
@@ -206,15 +207,57 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
                 keys = expected_keys(connector.namespace, world_size, data_plan, connector.geometry)
                 store.put_payloads(keys)
                 for rank in range(world_size):
-                    receipts.append(
+                    by_rank[rank].append(
                         conn_mod.PrefixReceipt(
                             index_key, replace(data_plan, block_ids=()), rank, meta.prefix_view
                         )
                     )
-            worker_meta = conn_mod.OscarOffloadWorkerMetadata(prefixes=tuple(receipts))
+            worker_meta = conn_mod.OscarOffloadWorkerMetadata()
+            for receipts in by_rank:
+                worker_meta = worker_meta.aggregate(
+                    conn_mod.OscarOffloadWorkerMetadata(prefixes=tuple(receipts)))
             connector.update_connector_output(NS(kv_connector_worker_meta=worker_meta, finished_recving=()))
 
         return conn_mod, connector, scheduler, requests, blocks, simulate_worker_publish
+
+    def test_tp4_same_step_cold_prefix_has_one_producer_per_content(self):
+        for shared, expected in ((True, 1), (False, 2)):
+            with self.subTest(shared=shared), tempfile.TemporaryDirectory() as tmpdir:
+                store = _DirStoreBackedMemory(Path(tmpdir))
+                _, connector, _, requests, blocks, publish = self._build_scheduler_connector(store)
+                for i in range(2):
+                    rid = str(i)
+                    hashes = _make_block_hashes(b"shared" if shared else rid.encode(), 21)
+                    req = _make_request(rid, 16500, hashes, num_computed_tokens=13824)
+                    requests[rid] = req
+                    start = 100 * i + 1
+                    blocks[rid] = (tuple(range(start, start + 7)),
+                                   tuple(range(start + 30, start + 51)))
+                step = connector.build_connector_meta(NS(
+                    num_scheduled_tokens={"0": 2304, "1": 2304}, scheduled_spec_decode_tokens={}))
+                self.assertEqual(len(step.prefixes), expected)
+                self.assertEqual(step.prefixes[0].block_ids, blocks["0"])
+                self.assertEqual(connector._get_pc_stats()["prefixes_deduped"], 2 - expected)
+                publish(step)
+                self.assertEqual(len(store.manifests), expected)
+                self.assertEqual(connector._get_pc_stats()["prefixes_published"], expected)
+                self.assertFalse(connector._prefix_publications)
+                for rid, req in requests.items():
+                    reader = _make_request("read-" + rid, req.num_prompt_tokens, req.block_hashes)
+                    self.assertEqual(connector.get_num_new_matched_tokens(reader, 0), (16128, True))
+
+    def test_same_index_with_inconsistent_page_hashes_fails_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = _DirStoreBackedMemory(Path(tmpdir))
+            mod, connector, _, requests, blocks, _ = self._build_scheduler_connector(store)
+            for rid in ("a", "b"):
+                requests[rid] = _make_request(rid, 5000, _make_block_hashes(b"same", 6))
+                blocks[rid] = ((1, 2), tuple(range(3, 9)))
+            requests["b"].block_hashes[2] = b"invalid intermediate hash"
+            with self.assertRaisesRegex(mod.OffloadLifecycleError, "inconsistent shared prefix"):
+                connector.build_connector_meta(NS(
+                    num_scheduled_tokens={"a": 4608, "b": 4608}, scheduled_spec_decode_tokens={}))
+            self.assertFalse(store.manifests)
 
     def test_prefix_index_key_is_slash_free_and_ssd_dir_store_safe(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -316,6 +359,52 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
                     plain_published.extend(p.committed_tokens for p in meta.prefixes)
                     publish(meta)
             self.assertEqual(plain_published, [59904])
+
+    def test_partial_hbm_hit_requires_only_remote_suffix_and_endpoint_on_every_rank(self):
+        from oscar_ascend.offload.plans import expected_keys, packed_gdn_key
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = _DirStoreBackedMemory(Path(tmpdir))
+            _, connector, _, requests, blocks, publish = self._build_scheduler_connector(store)
+            connector.geometry[0].update(format={"sink_tokens": 64})
+            req = requests["a"] = _make_request("a", 5000, _make_block_hashes(b"partial", 6))
+            blocks["a"] = (tuple(range(6)), tuple(range(6)))
+            meta = connector.build_connector_meta(NS(
+                num_scheduled_tokens={"a": 4608}, scheduled_spec_decode_tokens={}))
+            publish(meta)
+            plan = meta.prefixes[0]
+            data = replace(plan, base_key=f"prefix/data/{plan.base_key}")
+            rank0 = expected_keys(connector.namespace, 1, data, connector.geometry)
+            # HBM owns [0,2304) including the sink. Evict its remote copy.
+            for key in (rank0[0], rank0[2]):
+                store.objects.remove(key)
+            self.assertEqual(connector.get_num_new_matched_tokens(req, 0), (0, False))
+            self.assertEqual(connector.get_num_new_matched_tokens(req, 2304), (2304, True))
+            # The second half and recurrent endpoint are mandatory on every rank.
+            for key in (rank0[-2], packed_gdn_key(connector.namespace, 3, data, 0)):
+                store.objects.remove(key)
+                self.assertEqual(connector.get_num_new_matched_tokens(req, 2304), (0, False))
+                store.objects.add(key)
+
+    def test_prefix_rejects_another_checkpoints_gdn_with_matching_full_pages(self):
+        from oscar_ascend.offload.plans import expected_keys
+        from oscar_ascend.offload.transport import TransferError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = _DirStoreBackedMemory(Path(tmpdir))
+            _, connector, _, requests, blocks, publish = self._build_scheduler_connector(store)
+            req = requests["a"] = _make_request("a", 2500, _make_block_hashes(b"gdn", 3))
+            blocks["a"] = ((1,), (2, 3, 4))
+            meta = connector.build_connector_meta(NS(
+                num_scheduled_tokens={"a": 2304}, scheduled_spec_decode_tokens={}))
+            publish(meta)
+            manifest = next(iter(store.manifests.values()))
+            foreign = replace(meta.prefixes[0], base_key=manifest["base_key"] + "/foreign")
+            keys = expected_keys(connector.namespace, connector.world_size, foreign, connector.geometry)
+            store.put_payloads(keys)
+            manifest.update(base_key=foreign.base_key, keys=list(keys))
+            with self.assertRaises(TransferError):
+                connector.get_num_new_matched_tokens(req, 0)
 
     def test_lookup_diagnostics_distinguish_local_covered_index_miss_payload_missing_and_terminal_zero(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -746,6 +835,28 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
         self.assertEqual(partial_stats["packed_bytes"], 2 * 2 * 32)
         self.assertEqual(partial_stats["window_bytes"], 144)  # recent only, no sink
 
+        self.assertEqual(expected_keys(worker.namespace, 1, partial_plan, worker.geometry, loading=True),
+                         tuple(obj.key for obj in partial_objs))
+        # Evict only what HBM already owns. Sentinels expose a write to the
+        # local packed page or sink even if the original bytes were identical.
+        local_objects = {existing_objs[i].key: store.objects.pop(existing_objs[i].key) for i in (0, 3)}
+        for buf in bufs["full_0"]:
+            stride = len(buf) // num_pages
+            ctypes.memset(ctypes.addressof(buf) + 3 * stride, 77, stride)
+        for obj in partial_objs:
+            for segment in obj.segments:
+                ctypes.memset(segment.address, 0, segment.length)
+        worker.load_async = False
+        worker._load_payload(partial_plan)
+        for buf in bufs["full_0"]:
+            stride = len(buf) // num_pages
+            self.assertEqual(bytes(buf[3 * stride:4 * stride]), bytes([77]) * stride)
+        for obj in partial_objs:
+            restored = b"".join(ctypes.string_at(s.address, s.length) for s in obj.segments)
+            self.assertEqual(restored, store.objects[obj.key])
+        with self.assertRaisesRegex(ValueError, "aligned local prefix"):
+            worker._load_payload(replace(partial_plan, local_tokens=3))
+
         # Single-page shared prefix (count == 1): Page 0 gets BOTH sink and recent!
         plan_1p = PayloadPlan(
             "req-1p", 1, 0, 0, 4, ((0,), (0, 1)), "prefix/data/prefix/state/one",
@@ -756,6 +867,7 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
         self.assertEqual(stats_1p["window_bytes"], 96 + 144)  # full 5 rows across 2 layers!
 
         # Private swap (allow_duplicate=False) MUST still reject -3006 and fail!
+        store.objects.update(local_objects)
         with self.assertRaises(TransferError):
             worker.transport.put(existing_objs, allow_duplicate=False)
 
